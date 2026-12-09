@@ -25,6 +25,12 @@ After changes to dependencies, features or targets, regenerate notices:
 cargo about generate --locked --fail about.hbs --output-file DEPENDENCY_LICENSES.txt
 ```
 
+For automatic updates in Dependabot Cargo PRs, install a GitHub App on this
+repository with Contents read/write permission. Set its client ID in the Actions
+variable `LICENSE_APP_CLIENT_ID` and its private key in the Actions secret
+`LICENSE_APP_PRIVATE_KEY`. The app commits the generated file to the PR branch
+so the usual CI checks run on the new commit.
+
 The runtime dependency notices and bundled FIX data attribution remain separate
 in `DEPENDENCY_LICENSES.txt` and `THIRD_PARTY_LICENSES.txt`.
 

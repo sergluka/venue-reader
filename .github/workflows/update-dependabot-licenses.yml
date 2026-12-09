@@ -1,0 +1,72 @@
+name: Update Dependabot license inventory
+
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: ['dependabot/cargo/**']
+    types: [completed]
+
+permissions: {}
+
+env:
+  BRANCH: ${{ github.event.workflow_run.head_branch }}
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  generate:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      inventory: ${{ steps.generate.outputs.inventory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: generate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open_pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=master \
+            -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq 'any(.[]; .user.login == "dependabot[bot]"
+              and .head.repo.full_name == env.GITHUB_REPOSITORY and .head.sha == env.HEAD_SHA)')
+          if [[ $open_pr != true ]]; then exit 0; fi
+
+          # Only Cargo inputs may come from the PR. Run the generator from the trusted checkout.
+          git diff --exit-code --quiet "HEAD...$HEAD_SHA" -- . ':!Cargo.toml' ':!Cargo.lock' ':!DEPENDENCY_LICENSES.txt'
+          git worktree add --detach "$RUNNER_TEMP/pr" "$HEAD_SHA"
+          cd "$RUNNER_TEMP/pr"
+          bash "$GITHUB_WORKSPACE/.github/generate-license-inventory.sh" "$RUNNER_TEMP/licenses"
+          if ! cmp -s DEPENDENCY_LICENSES.txt "$RUNNER_TEMP/licenses"; then
+            echo "inventory=$(base64 -w0 "$RUNNER_TEMP/licenses")" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: generate
+    if: needs.generate.outputs.inventory != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ vars.LICENSE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.LICENSE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Commit the inventory
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          INVENTORY: ${{ needs.generate.outputs.inventory }}
+        run: |
+          gh api graphql -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" -f head="$HEAD_SHA" \
+            -f contents="$INVENTORY" -f query='
+              mutation($repo: String!, $branch: String!, $head: GitObjectID!, $contents: Base64String!) {
+                createCommitOnBranch(input: {
+                  branch: {repositoryNameWithOwner: $repo, branchName: $branch}
+                  expectedHeadOid: $head
+                  message: {headline: "build: refresh dependency license inventory"}
+                  fileChanges: {additions: [{path: "DEPENDENCY_LICENSES.txt", contents: $contents}]}
+                }) { commit { url } }
+              }'
