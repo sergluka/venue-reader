@@ -401,9 +401,9 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 ----------------------------------------
 - serde_spanned 1.1.3
-- toml 1.2.1+spec-1.1.0
+- toml 1.2.3+spec-1.1.0
 - toml_datetime 1.1.3+spec-1.1.0
-- toml_parser 1.1.5+spec-1.1.0
+- toml_parser 1.1.7+spec-1.1.0
 - toml_writer 1.2.0+spec-1.1.0
 
 Copyright (c) Individual contributors
@@ -536,10 +536,10 @@ MIT License (MIT)
 - lsp-server 0.10.0
 - proc-macro2 1.0.107
 - quote 1.0.47
-- serde 1.0.229
-- serde_core 1.0.229
-- serde_derive 1.0.229
-- serde_json 1.0.154
+- serde 1.0.230
+- serde_core 1.0.230
+- serde_derive 1.0.230
+- serde_json 1.0.157
 - serde_path_to_error 0.1.20
 - syn 2.0.119
 - syn 3.0.3
@@ -600,7 +600,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 ----------------------------------------
 - aho-corasick 1.1.5
-- globset 0.4.21
+- globset 0.4.22
 - memchr 2.8.3
 
 The MIT License (MIT)
