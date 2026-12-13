@@ -15,7 +15,7 @@ pub enum SkipReason {
     FieldsPerLine(u32),
 }
 
-pub(super) fn check_line_bytes(length: usize, limit: u32) -> Result<(), SkipReason> {
+pub(crate) fn check_line_bytes(length: usize, limit: u32) -> Result<(), SkipReason> {
     if u32::try_from(length).is_ok_and(|length| length <= limit) {
         Ok(())
     } else {
@@ -70,7 +70,7 @@ pub struct FieldSpan {
 
 /// No FIX tag has 256 digits, so a longer run is junk rather than a tag. The
 /// rule is what lets a decoded field store the tag length in a byte.
-const MAX_TAG_DIGITS: usize = 255;
+pub(crate) const MAX_TAG_DIGITS: usize = 255;
 
 const SOH: u8 = 0x01;
 
@@ -113,8 +113,26 @@ fn scan_line<const COLLECT_SPANS: bool>(
     bytes: &[u8],
     fields_per_line: u32,
 ) -> Result<LineTokens, SkipReason> {
-    let separator = sniff_separator(bytes);
+    scan_with::<COLLECT_SPANS>(
+        bytes,
+        fields_per_line,
+        sniff_separator(bytes),
+        |_, _, _, _| ValueEnd::Scalar,
+    )
+}
 
+pub(crate) enum ValueEnd {
+    Scalar,
+    Data(usize),
+    Uncertain,
+}
+
+pub(crate) fn scan_with<const COLLECT_SPANS: bool>(
+    bytes: &[u8],
+    fields_per_line: u32,
+    separator: Option<u8>,
+    mut value_boundary: impl FnMut(u32, usize, usize, &[FieldSpan]) -> ValueEnd,
+) -> Result<LineTokens, SkipReason> {
     let cursor = skip_blanks(bytes, 0);
     if cursor == bytes.len() {
         return Ok(empty(LineKind::Empty, separator));
@@ -124,12 +142,19 @@ fn scan_line<const COLLECT_SPANS: bool>(
     }
 
     let mut tokens = empty(LineKind::Other, separator);
-    let mut stopped_at = scan_fields::<COLLECT_SPANS>(bytes, 0, fields_per_line, &mut tokens)?;
+    let mut stopped_at =
+        scan_fields::<COLLECT_SPANS>(bytes, 0, fields_per_line, &mut tokens, &mut value_boundary)?;
     // A leading field takes precedence over a later anchored BeginString.
     if tokens.kind == LineKind::Other {
         if let Some(prefix) = resync_offset(bytes, separator) {
             tokens.prefix_len = offset(prefix);
-            stopped_at = scan_fields::<COLLECT_SPANS>(bytes, prefix, fields_per_line, &mut tokens)?;
+            stopped_at = scan_fields::<COLLECT_SPANS>(
+                bytes,
+                prefix,
+                fields_per_line,
+                &mut tokens,
+                &mut value_boundary,
+            )?;
         }
     }
     tokens.trailing_junk_at = (stopped_at < bytes.len()).then_some(offset(stopped_at));
@@ -149,7 +174,7 @@ fn empty(kind: LineKind, separator: Option<u8>) -> LineTokens {
 /// The grammar allows `\x01`, `|` and `^` interchangeably within one message,
 /// which mis-splits a `|` inside free text on a SOH-separated line. Pick one
 /// per line instead, most-specific first.
-fn sniff_separator(bytes: &[u8]) -> Option<u8> {
+pub(crate) fn sniff_separator(bytes: &[u8]) -> Option<u8> {
     // `contains` on a byte slice is memchr — vectorised, and it stops at the
     // first hit. A hand-rolled single pass over all three candidates reads the
     // whole line every time and is the slower answer, not the faster one.
@@ -183,6 +208,7 @@ fn scan_fields<const COLLECT_SPANS: bool>(
     from: usize,
     limit: u32,
     tokens: &mut LineTokens,
+    value_boundary: &mut impl FnMut(u32, usize, usize, &[FieldSpan]) -> ValueEnd,
 ) -> Result<usize, SkipReason> {
     let mut count = 0;
     let mut cursor = from;
@@ -195,14 +221,26 @@ fn scan_fields<const COLLECT_SPANS: bool>(
             return Err(SkipReason::FieldsPerLine(limit));
         }
         let value_start = tag_end + 1;
-        let value_end = tokens
-            .separator
-            .and_then(|separator| {
-                bytes[value_start..]
-                    .iter()
-                    .position(|&byte| byte == separator)
-            })
-            .map_or(bytes.len(), |relative| value_start + relative);
+        let tag = if COLLECT_SPANS {
+            parse_tag(&bytes[start..tag_end])
+        } else {
+            0
+        };
+        let value_end = match value_boundary(tag, start, value_start, &tokens.fields) {
+            ValueEnd::Uncertain => {
+                tokens.kind = LineKind::Message;
+                return Ok(start);
+            }
+            ValueEnd::Data(boundary) => boundary,
+            ValueEnd::Scalar => tokens
+                .separator
+                .and_then(|separator| {
+                    bytes[value_start..]
+                        .iter()
+                        .position(|&byte| byte == separator)
+                })
+                .map_or(bytes.len(), |relative| value_start + relative),
+        };
         if COLLECT_SPANS {
             if count == 0 {
                 // A failed prefix probe must not allocate. One raw value may occupy the entire line.
@@ -213,7 +251,7 @@ fn scan_fields<const COLLECT_SPANS: bool>(
                 );
             }
             tokens.fields.push(FieldSpan {
-                tag: parse_tag(&bytes[start..tag_end]),
+                tag,
                 tag_start: offset(start),
                 tag_end: offset(tag_end),
                 value_start: offset(value_start),
@@ -256,7 +294,7 @@ fn offset(at: usize) -> ByteOffset {
 }
 
 /// `u32::MAX` marks a run that does not fit; the span still stands.
-fn parse_tag(digits: &[u8]) -> u32 {
+pub(crate) fn parse_tag(digits: &[u8]) -> u32 {
     let mut tag: u32 = 0;
     for &digit in digits {
         match tag

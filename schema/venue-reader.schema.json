@@ -259,6 +259,18 @@
               },
               "description": "Check presence of BeginString(8), BodyLength(9), and CheckSum(10) on every parsed field sequence. With BeginString(8) and at least two fields, also check length and checksum values and offer their joint repair. Never guess or insert BeginString(8)."
             },
+            "dataLength": {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/rule"
+                }
+              ],
+              "default": {
+                "enabled": true,
+                "severity": "error"
+              },
+              "description": "Check dictionary-defined length/data pairs in each message and group entry. Report a measured byte count and offer a correction when the payload end is independently known."
+            },
             "dictionaryVersion": {
               "allOf": [
                 {
@@ -380,7 +392,7 @@
           "default": 52428800,
           "minimum": 0,
           "maximum": 4294967295,
-          "description": "Maximum physical line size in bytes for FIX analysis. Includes the log prefix and delimiters, excluding the line ending."
+          "description": "Maximum bytes per physical line. Native diagnostics and repairs also apply this limit to a bounded multiline record, including the log prefix, delimiters and line endings inside DATA."
         },
         "fieldsPerLine": {
           "type": "integer",

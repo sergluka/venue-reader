@@ -43,6 +43,15 @@ pub(super) fn offers_code_actions(caps: &ClientCapabilities) -> bool {
     literals && versioned_edits(caps)
 }
 
+pub(super) fn offers_repair_command(caps: &ClientCapabilities) -> bool {
+    offers_code_actions(caps)
+        && caps
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.apply_edit)
+            == Some(true)
+}
+
 pub(super) fn defers_action_edits(caps: &ClientCapabilities) -> bool {
     offers_code_actions(caps)
         && caps
@@ -221,13 +230,19 @@ pub fn initialize_result(encoding: PositionEncoding, caps: &ClientCapabilities) 
             // against — a client either invokes it or does not — and the list
             // is what a client matches a name against before sending one.
             execute_command_provider: Some(ExecuteCommandOptions {
-                commands: vec![
+                commands: [
                     super::execute_command::DECODE.to_owned(),
                     super::execute_command::USE_DICTIONARY.to_owned(),
                     super::execute_command::LIST_DICTIONARIES.to_owned(),
                     super::execute_command::DESCRIBE_OVERRIDES.to_owned(),
                     super::execute_command::DESCRIBE_TAG.to_owned(),
-                ],
+                ]
+                .into_iter()
+                .chain(
+                    offers_repair_command(caps)
+                        .then(|| super::execute_command::REPAIR_DATA_LENGTH.to_owned()),
+                )
+                .collect(),
                 ..Default::default()
             }),
             workspace: Some(WorkspaceOptions {

@@ -81,6 +81,19 @@ pub fn repair_line(
     names: &DictionaryNames,
     cancelled: &AtomicBool,
 ) -> Result<Option<LineRepair>> {
+    repair_line_at(bytes, cached, ctx, registry, names, cancelled, None)
+}
+
+/// A selected correction may compose with enabled envelope finalizers.
+pub(crate) fn repair_line_at(
+    bytes: &[u8],
+    cached: Option<&LineAnalysis>,
+    ctx: &Ctx,
+    registry: &Registry,
+    names: &DictionaryNames,
+    cancelled: &AtomicBool,
+    selected: Option<ByteOffset>,
+) -> Result<Option<LineRepair>> {
     checkpoint(cancelled)?;
     if registry.is_empty() {
         return Ok(None);
@@ -106,7 +119,8 @@ pub fn repair_line(
     }
     let mut text: Option<(&str, String)> = None;
     let mut pieces = Pieces(vec![Piece::Original(0..bytes.len())]);
-    let line = registry.line_ctx(bytes, message, names.of_analysis(message));
+    let mut line = registry.line_ctx(bytes, message, names.of_analysis(message));
+    line.repair_at = selected;
     let original_claims = original_diags
         .iter()
         .filter(|diag| {
@@ -124,6 +138,7 @@ pub fn repair_line(
     let mut repaired_rules = HashSet::new();
     let mut titles = Vec::new();
     let mut ceilings: HashMap<&'static str, usize> = HashMap::new();
+    let mut changed_selected = false;
     loop {
         checkpoint(cancelled)?;
         let mut contributions = Vec::new();
@@ -135,7 +150,11 @@ pub fn repair_line(
             let current_bytes = text
                 .as_ref()
                 .map_or(bytes, |(_, current)| current.as_bytes());
-            let line = registry.line_ctx(current_bytes, message, names.of_analysis(message));
+            let mut line = registry.line_ctx(current_bytes, message, names.of_analysis(message));
+            if selected.is_some() && !finalizer && changed_selected {
+                continue;
+            }
+            line.repair_at = selected;
             let candidates = candidates(&line, &diags, registry, finalizer, cancelled)?;
             if candidates.is_empty() {
                 continue;
@@ -158,6 +177,9 @@ pub fn repair_line(
             normalize_edits(current, &mut edits)?;
             if edits.is_empty() {
                 return Err(invalid("A repair provider proposed no change"));
+            }
+            if !finalizer {
+                changed_selected = true;
             }
             pieces.apply(&edits, cancelled)?;
             let next = pieces.text(original);
@@ -287,6 +309,9 @@ fn candidates(
         let RepairPolicy::Safe(provider) = rule.repair_policy() else {
             continue;
         };
+        if line.repair_at.is_some() && !provider.finalizer && rule.id() != super::data_length::ID {
+            continue;
+        }
         if provider.finalizer != finalizer
             || !diags
                 .iter()
@@ -872,6 +897,52 @@ mod tests {
         let result = apply(line, &repair);
         assert!(result.contains("55=GOOD|55=BAD|"));
         assert!(repaired(&result, &registry).unwrap().is_none());
+    }
+
+    #[test]
+    fn data_length_composes_with_enabled_envelope_repairs_across_a_width_change() {
+        use crate::rules::data_length::DataLength;
+        let body = "35=5|354=9|355=0123456789|";
+        let original = format!("8=FIX.4.4|9={}|{body}10=000|", body.len());
+        let data_only = registry(vec![&DataLength]);
+        let repair = repaired(&original, &data_only).unwrap().unwrap();
+        let fixed = apply(&original, &repair);
+        assert_eq!(fixed, original.replace("354=9", "354=10"));
+        assert!(super::super::tests::codes(&fixed)
+            .iter()
+            .any(|code| code == "bodyLength"));
+        assert!(repaired(&fixed, &data_only).unwrap().is_none());
+        let both = registry(vec![&DataLength, &Integrity]);
+        let corrected = apply(&original, &repaired(&original, &both).unwrap().unwrap());
+        assert!(corrected.contains(&format!("9={}|", body.len() + 1)));
+        assert!(corrected.contains("354=10|355=0123456789|"));
+        assert!(repaired(&corrected, &both).unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_declaration_reports_its_measured_extent_and_repairs_only_the_digits() {
+        use crate::rules::data_length::DataLength;
+        let body = "35=A|95=8|96=A|";
+        let line = format!("8=FIX.4.4|9={}|{body}10=000|", body.len());
+        let registry = registry(vec![&DataLength]);
+        let repair = repaired(&line, &registry).unwrap().unwrap();
+        assert_eq!(repair.diags.len(), 1);
+        assert!(repair.diags[0]
+            .message
+            .contains("overrun: declared 8 bytes, observed 1 bytes"));
+        assert_eq!(apply(&line, &repair), line.replace("95=8", "95=1"));
+    }
+
+    #[test]
+    fn a_framing_fault_supplies_no_automatic_repair() {
+        use crate::rules::data_length::DataLength;
+        let body = "35=5|354=4|355=€|";
+        let original = format!("8=FIX.4.4|9={}|{body}10=000|", body.len());
+        let registry = registry(vec![&DataLength, &Integrity]);
+        let findings = super::super::tests::diags(&original);
+        assert!(findings.iter().any(|diag| diag.kind.code == "dataFraming"
+            && matches!(diag.kind.fixability, Fixability::RequiresJudgment(_))));
+        assert!(repaired(&original, &registry).unwrap().is_none());
     }
 
     fn registry(rules: Vec<&'static dyn Rule>) -> Registry {

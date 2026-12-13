@@ -8,6 +8,7 @@
 //! Spans are bytes. Conversion to LSP positions happens at the publish site and
 //! nowhere else, so a rule never constructs a protocol type.
 
+pub mod data_length;
 pub mod integrity;
 pub mod repair;
 pub mod structure;
@@ -30,6 +31,7 @@ pub const BUILTINS: &[&dyn Rule] = &[
     &structure::UnknownVersion,
     &structure::DictionaryVersion,
     &integrity::Integrity,
+    &data_length::DataLength,
     &unknown::UnknownMsgType,
     &unknown::UnknownTag,
 ];
@@ -106,6 +108,7 @@ impl Precondition {
 pub struct LineCtx<'a> {
     pub bytes: &'a [u8],
     pub message: &'a MessageAnalysis,
+    pub(crate) repair_at: Option<ByteOffset>,
     pub selected_version: Option<&'a str>,
     /// The names of the dictionaries that decoded the line — configured, else
     /// the file name; `None` for bundled tables.
@@ -122,6 +125,7 @@ impl<'a> LineCtx<'a> {
             bytes,
             message,
             selected_version: None,
+            repair_at: None,
             labels: Labels::default(),
             integrity: OnceCell::new(),
             fix_message: OnceCell::new(),
@@ -178,6 +182,7 @@ pub struct Checked {
 
 /// The enabled rules and the severity each was configured with. Rebuilt on
 /// every committed configuration.
+#[derive(Clone)]
 pub struct Registry {
     enabled: bool,
     rules: Vec<(&'static dyn Rule, Severity)>,
@@ -241,6 +246,18 @@ impl Registry {
         self.rules
             .iter()
             .any(|(rule, _)| matches!(rule.repair_policy(), repair::RepairPolicy::Safe(_)))
+    }
+
+    pub(crate) fn repairs_data(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|(rule, _)| rule.id() == data_length::ID)
+    }
+
+    pub(crate) fn without_data_repairs(&self) -> Self {
+        let mut rules = self.clone();
+        rules.rules.retain(|(rule, _)| rule.id() != data_length::ID);
+        rules
     }
 
     fn line_ctx<'a>(
@@ -617,6 +634,7 @@ pub(crate) mod tests {
                 "unknownVersion",
                 "dictionaryVersion",
                 "integrity",
+                "dataLength",
                 "unknownMsgType",
                 "unknownTag",
             ]

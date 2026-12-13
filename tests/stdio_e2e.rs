@@ -794,3 +794,51 @@ fn document_symbol_chunks_preserve_encoded_unicode_and_oversized_roots_over_stdi
         .expect("large chunk");
     assert_eq!(oversized.as_array().expect("large array").len(), 1);
 }
+
+#[test]
+fn raw_data_counts_original_bytes_and_literal_unicode_over_stdio() {
+    let mut client = StdioClient::start("data-length-wire", None, None);
+    let uri = client.write_workspace("binary.fix", b"");
+    client.request("initialize", json!({
+        "capabilities":{}, "initializationOptions":{"fix":{"diagnostics":{"rules":{"integrity":false}}}}
+    }));
+    client.notify("initialized", json!({}));
+
+    // The transport escape and its literal Unicode spelling carry different bytes.
+    let payload = format!("A\x01\0{RAW_BYTE_MARKER}\u{f7ff}�");
+    let payload_bytes = b"A\x01\0\xff\xef\x9f\xbf\xef\xbf\xbd";
+    let header = format!("35=A\x0195={}\x0196=", payload_bytes.len());
+    let body_len = header.len() + payload_bytes.len() + 1;
+    let text = format!("8=FIX.4.4\x019={body_len}\x01{header}{payload}\x0110=000\x01");
+    let mut request = serde_json::to_vec(&json!({
+        "jsonrpc":"2.0", "method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"languageId":"fix","version":1,"text":text}}
+    }))
+    .unwrap();
+    replace_marker_with_raw_byte(&mut request, RAW_BYTE_MARKER.as_bytes(), 0xff);
+    client.send_raw_body(&request);
+    let correct = client.wait_for_notification("textDocument/publishDiagnostics", |params| {
+        params["version"] == 1
+    });
+    assert_eq!(correct["diagnostics"], json!([]));
+
+    let body = "35=5|354=1|355=�|";
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri,"version":2},
+            "contentChanges":[{"text":format!("8=FIX.4.4|9={}|{body}10=000|",body.len())}]
+        }),
+    );
+    let changed = client.wait_for_notification("textDocument/publishDiagnostics", |params| {
+        params["version"] == 2
+    });
+    let diagnostics = changed["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"], "dataLength");
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("3 bytes"));
+    assert!(client.shutdown_and_exit().success());
+}

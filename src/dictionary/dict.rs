@@ -223,6 +223,10 @@ pub enum Dict {
     Owned(Arc<ParsedDict>),
 }
 
+fn is_length_type(datatype: &str) -> bool {
+    datatype.eq_ignore_ascii_case("Length") || datatype.eq_ignore_ascii_case("int")
+}
+
 impl Dict {
     pub fn version(&self) -> Option<&str> {
         match self {
@@ -243,6 +247,48 @@ impl Dict {
             (Dict::Owned(a), Dict::Owned(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
+    }
+
+    pub(crate) fn bundled_data_tags() -> impl Iterator<Item = u32> {
+        super::statics::DATA_LENGTH_TAGS.iter().map(|row| row.0)
+    }
+
+    pub(crate) fn custom_data_tags(&self) -> impl Iterator<Item = u32> + '_ {
+        let fields = match self {
+            Self::Owned(dict) => dict.fields.as_slice(),
+            Self::Static(_) => &[],
+        };
+        fields
+            .iter()
+            .filter(|field| field.datatype_class == Datatype::Data)
+            .map(|field| field.tag)
+    }
+
+    pub(crate) fn is_data(&self, tag: u32) -> bool {
+        self.field_idx(tag)
+            .is_some_and(|index| self.field(index).datatype_class() == Datatype::Data)
+    }
+
+    /// The length field for these DATA bytes in this dictionary.
+    pub fn data_length_tag(&self, data_tag: u32) -> Option<u32> {
+        let data = self.field(self.field_idx(data_tag)?);
+        if data.datatype_class() != Datatype::Data {
+            return None;
+        }
+        let length = if let Some(tag) = data.explicit_length_tag() {
+            self.field(self.field_idx(tag)?)
+        } else {
+            let pairs = super::statics::DATA_LENGTH_TAGS;
+            let index = pairs.binary_search_by_key(&data_tag, |pair| pair.0).ok()?;
+            let (_, data_name, length_tag, length_name) = pairs[index];
+            let length = self.field(self.field_idx(length_tag)?);
+            if data.name() != data_name || length.name() != length_name {
+                return None;
+            }
+            length
+        };
+        (length.tag() != crate::tag::BODY_LENGTH && is_length_type(length.datatype()))
+            .then_some(length.tag())
     }
 
     pub fn field_idx(&self, tag: u32) -> Option<FieldIdx> {
@@ -604,8 +650,16 @@ impl<'a> FieldView<'a> {
         }
     }
 
+    fn explicit_length_tag(&self) -> Option<u32> {
+        match self {
+            FieldView::Owned(field) => field.length_tag,
+            _ => None,
+        }
+    }
+
     pub fn to_owned_def(&self) -> FieldDef {
         FieldDef {
+            length_tag: self.explicit_length_tag(),
             tag: self.tag(),
             name: self.name().to_owned(),
             datatype: self.datatype().to_owned(),

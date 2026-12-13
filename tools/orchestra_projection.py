@@ -56,6 +56,7 @@ class Field:
     id: str
     name: str
     type: str
+    length_id: str
     added: str
     added_ep: str
     deprecated: str
@@ -162,6 +163,7 @@ def parse(data: bytes) -> Repository:
             id=attr(element, "id"),
             name=attr(element, "name"),
             type=attr(element, "type"),
+            length_id=attr(element, "lengthId"),
             added=attr(element, "added"),
             added_ep=attr(element, "addedEP"),
             deprecated=attr(element, "deprecated"),
@@ -200,6 +202,15 @@ def validate(repo: Repository) -> None:
     # would claim ownership nothing in the source supports. Other fields may
     # share the set — 216 of them do — which is why id decides and use does not.
     by_id = {field.id: field for field in repo.fields}
+    for field in repo.fields:
+        if field.length_id:
+            length = by_id.get(field.length_id)
+            if (
+                field.type.lower() not in ("data", "xmldata")
+                or length is None
+                or length.type != "Length"
+            ):
+                raise Invalid(f"field {field.id}: invalid lengthId {field.length_id}")
     for code_set in repo.code_sets.values():
         owner = by_id.get(code_set.id)
         if owner is not None and owner.type != code_set.name:
@@ -243,6 +254,7 @@ def emit(repo: Repository) -> str:
                 ("id", field.id),
                 ("name", field.name),
                 ("type", base_type),
+                ("lengthId", field.length_id),
                 ("added", field.added),
                 ("addedEP", ep_text(field.added_ep)),
                 ("deprecated", field.deprecated),

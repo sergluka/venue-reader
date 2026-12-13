@@ -60,6 +60,9 @@ use dispatch::{Answer, Dispatched, Notices, Snapshot};
 /// Outgoing `workspace/configuration` pulls carry their generation so a stale or
 /// closed-document reply can be dropped.
 pub enum OutgoingRequest {
+    ApplyRepair {
+        command: RequestId,
+    },
     BaseConfig {
         generation: u64,
     },
@@ -250,6 +253,7 @@ pub(super) struct ClientSupport {
     pub overlaps_tokens: bool,
     pub summary_tokens: bool,
     pub takes_actions: bool,
+    pub applies_repairs: bool,
     pub defers_action_edits: bool,
     pub disabled_actions: bool,
     /// Whether code actions may be marked as preferred.
@@ -272,6 +276,7 @@ impl Default for ClientSupport {
             overlaps_tokens: false,
             summary_tokens: false,
             takes_actions: false,
+            applies_repairs: false,
             defers_action_edits: false,
             disabled_actions: false,
             prefers_actions: false,
@@ -508,6 +513,21 @@ impl ServerState {
             return;
         };
         match data {
+            OutgoingRequest::ApplyRepair { command } => {
+                let result = resp.response_result.and_then(|value| {
+                    if value.get("applied").and_then(Value::as_bool) == Some(true) {
+                        Ok(Some(Answer::Json(Value::Null)))
+                    } else {
+                        Err(config_pull::request_failed(
+                            value
+                                .get("failureReason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("The client declined the repair"),
+                        ))
+                    }
+                });
+                self.complete_request(command, Ok(result));
+            }
             OutgoingRequest::BaseConfig { generation } => {
                 self.on_base_reply(generation, resp.response_result);
             }
@@ -541,6 +561,7 @@ impl ServerState {
         doc.set_ctx(ctx);
         Some(Snapshot {
             lines: doc.lines.clone(),
+            record_index: doc.record_index.clone(),
             encoding,
             ctx: doc.ctx.clone(),
             names,

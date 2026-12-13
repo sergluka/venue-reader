@@ -27,9 +27,9 @@ use serde_json::json;
 use super::dispatch::Snapshot;
 use super::progress::{notify, Progress};
 use super::{OutgoingRequest, ServerState};
-use crate::codec::{tokenize::check_limits, LineAnalysis};
+use crate::codec::LineAnalysis;
 use crate::ctx::analyze;
-use crate::document::{Column, Columns, LineNo};
+use crate::document::{byte_to_position, Column, Columns, DocumentRecord, LineNo};
 use crate::rules::{Checked, Diag, Scope};
 use crate::transport::Sink;
 use cap::{Admit, CappedFindings, Quota};
@@ -38,8 +38,6 @@ use cap::{Admit, CappedFindings, Quota};
 const DEBOUNCE: Duration = Duration::from_millis(80);
 /// A publish costs the client a redraw of its whole problem list.
 const PUBLISH_EVERY: Duration = Duration::from_millis(250);
-/// Cancellation is cooperative; this is how often the walk asks.
-const CANCEL_EVERY: usize = 256;
 /// The `default` arm still has to name a timeout when nothing is pending.
 const IDLE: Duration = Duration::from_secs(3600);
 
@@ -291,11 +289,8 @@ fn walk(job: &Job, reports: &Sender<Report>) -> usize {
     let mut last_sent = Instant::now();
     let mut document_keys = HashSet::new();
 
-    for (number, line) in job.snapshot.lines.iter().enumerate() {
-        if number % CANCEL_EVERY == 0 && job.cancel.load(Ordering::Relaxed) {
-            return total;
-        }
-        let checked = check_line(&job.snapshot, &line.bytes, &quota);
+    for record in job.snapshot.records(&job.cancel) {
+        let checked = check_record(&job.snapshot, &record, &quota);
         total += checked.counted;
         for diag in checked.diags {
             if let Some(key) = &diag.document_key {
@@ -305,7 +300,7 @@ fn walk(job: &Job, reports: &Sender<Report>) -> usize {
             }
             total += 1;
             if quota.admit(diag.severity) != Admit::Refused {
-                batch.push((LineNo::new(number as u32), diag));
+                batch.push((record.first, diag));
             }
         }
         if last_sent.elapsed() >= job.every {
@@ -313,7 +308,7 @@ fn walk(job: &Job, reports: &Sender<Report>) -> usize {
             let sent = reports.send(Report::Progressed {
                 uri: job.uri.clone(),
                 generation: job.generation,
-                percentage: percent(number + 1, job.snapshot.lines.len()),
+                percentage: percent(record.last.index() + 1, job.snapshot.lines.len()),
             });
             if sent.is_err() {
                 return total;
@@ -333,7 +328,7 @@ fn walk(job: &Job, reports: &Sender<Report>) -> usize {
             }
         }
     }
-    if !batch.is_empty() {
+    if !batch.is_empty() && !job.cancel.load(Ordering::Relaxed) {
         let _ = reports.send(Report::Batch {
             uri: job.uri.clone(),
             generation: job.generation,
@@ -343,14 +338,21 @@ fn walk(job: &Job, reports: &Sender<Report>) -> usize {
     total
 }
 
-fn check_line(snapshot: &Snapshot, bytes: &[u8], quota: &Quota) -> Checked {
-    let analysis = if snapshot.rules.is_empty() {
-        match check_limits(bytes, snapshot.ctx.line_bytes, snapshot.ctx.fields_per_line) {
+fn check_record(snapshot: &Snapshot, record: &DocumentRecord<'_>, quota: &Quota) -> Checked {
+    let bytes = record.bytes.as_ref();
+    let cached = record.analysis_if_cached();
+    let fresh;
+    let analysis = if let Some(cached) = cached.as_deref() {
+        cached
+    } else if snapshot.rules.is_empty() {
+        match snapshot.ctx.check_limits(bytes) {
             Ok(()) => return Checked::default(),
-            Err(reason) => LineAnalysis::Skipped(reason),
+            Err(reason) => fresh = LineAnalysis::Skipped(reason),
         }
+        &fresh
     } else {
-        analyze(bytes, &snapshot.ctx)
+        fresh = analyze(bytes, &snapshot.ctx);
+        &fresh
     };
     let scope = Scope {
         labels: analysis
@@ -360,7 +362,7 @@ fn check_line(snapshot: &Snapshot, bytes: &[u8], quota: &Quota) -> Checked {
         count_from: quota.refused_from(),
         only: None,
     };
-    snapshot.rules.check(bytes, &analysis, &scope)
+    snapshot.rules.check(bytes, analysis, &scope)
 }
 
 /// LSP takes a `uinteger` 0..=100. An empty document is finished, not nowhere.
@@ -373,11 +375,11 @@ fn percent(done: usize, total: usize) -> u32 {
 
 /// The LSP shape of one diagnostic. `data` carries the rule id so a code action
 /// can find its way back without re-parsing the message.
-fn as_lsp(line: LineNo, diag: &Diag, columns: (Column, Column)) -> serde_json::Value {
+fn as_lsp(diag: &Diag, start: (LineNo, Column), end: (LineNo, Column)) -> serde_json::Value {
     json!({
         "range": {
-            "start": { "line": line, "character": columns.0 },
-            "end": { "line": line, "character": columns.1 },
+            "start": { "line": start.0, "character": start.1 },
+            "end": { "line": end.0, "character": end.1 },
         },
         "severity": lsp_severity(diag.severity),
         "code": diag.kind.code.as_ref(),
@@ -415,6 +417,27 @@ pub(super) fn render(found: &[(LineNo, &Diag)], snapshot: &Snapshot) -> Vec<serd
             at = end;
             continue;
         };
+        if group
+            .iter()
+            .any(|(_, diag)| diag.end.index() > line.bytes.len())
+        {
+            let position = |offset| {
+                let (row, byte) = crate::document::records::locate(
+                    &snapshot.lines[line_number.index()..],
+                    line_number,
+                    offset,
+                );
+                (
+                    row,
+                    byte_to_position(&snapshot.lines[row.index()], byte, snapshot.encoding),
+                )
+            };
+            for (_, diag) in group {
+                out.push(as_lsp(diag, position(diag.start), position(diag.end)));
+            }
+            at = end;
+            continue;
+        }
         let columns = Columns::of(
             line,
             group.iter().flat_map(|(_, diag)| [diag.start, diag.end]),
@@ -422,9 +445,9 @@ pub(super) fn render(found: &[(LineNo, &Diag)], snapshot: &Snapshot) -> Vec<serd
         );
         for (_, diag) in group {
             out.push(as_lsp(
-                line_number,
                 diag,
-                (columns.at(diag.start), columns.at(diag.end)),
+                (line_number, columns.at(diag.start)),
+                (line_number, columns.at(diag.end)),
             ));
         }
         at = end;
@@ -808,6 +831,7 @@ mod tests {
                 None,
             )),
             lines: doc.lines.clone(),
+            record_index: doc.record_index.clone(),
             encoding: crate::document::PositionEncoding::Utf8,
             ctx: doc.ctx.clone(),
             population: doc.population.clone(),

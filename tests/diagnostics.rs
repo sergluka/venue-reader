@@ -1179,3 +1179,248 @@ fn a_pending_limit_increase_uses_the_latest_edge_text_when_enabling_modelines() 
     assert!(client.hover(URI, 1, 1).unwrap().is_null());
     client.shutdown();
 }
+
+#[test]
+fn multiline_data_edits_revalidate_the_record_and_preserve_the_next_message() {
+    // The second row begins with tag-shaped payload bytes.
+    let first = harness::frame("FIX.4.4", "35=A|95=8|96=A\r\n777=X|354=1|355=€|");
+    let next = harness::frame("FIX.4.4", "35=5|354=1|355=é|");
+    let text = format!("{first}\r\n{next}");
+    let mut client = TestClient::start();
+    client.initialize(&["utf-16"]);
+    client.did_open(URI, &text, 1);
+    let initial = client.wait_for("textDocument/publishDiagnostics");
+    let diagnostics = initial["diagnostics"].as_array().unwrap();
+    let lengths: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| diag["code"] == "dataLength")
+        .collect();
+    assert_eq!(lengths.len(), 2, "{initial}");
+    assert_eq!(
+        lengths[0]["range"]["start"],
+        json!({"line":1, "character":10})
+    );
+    assert_eq!(lengths[1]["range"]["start"]["line"], 2);
+    assert!(!diagnostics.iter().any(|diag| diag["code"] == "unknownTag"));
+
+    let digit = text.find("95=8").unwrap() + 3;
+    client.notify("textDocument/didChange", json!({
+        "textDocument": {"uri": URI, "version": 2},
+        "contentChanges": [{
+            "range": { "start": {"line":0, "character":digit}, "end":{"line":0, "character":digit+1} },
+            "text":"1"
+        }]
+    }));
+    let changed = client.wait_for("textDocument/publishDiagnostics");
+    let diagnostics = changed["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag["code"] == "dataFraming" && diag["range"]["start"]["line"] == 0),
+        "{changed}"
+    );
+    assert!(!diagnostics
+        .iter()
+        .any(|diag| diag["range"]["start"]["line"] == 1));
+    assert!(diagnostics
+        .iter()
+        .any(|diag| diag["code"] == "dataLength" && diag["range"]["start"]["line"] == 2));
+
+    let mut fresh = TestClient::start();
+    fresh.initialize(&["utf-16"]);
+    fresh.did_open(URI, &text.replacen("95=8", "95=1", 1), 2);
+    assert_eq!(changed, fresh.wait_for("textDocument/publishDiagnostics"));
+    fresh.shutdown();
+    client.shutdown();
+}
+
+#[test]
+fn appending_data_after_the_last_lf_matches_a_fresh_open() {
+    let payload = "A\n777=XX";
+    let next = harness::frame("FIX.4.4", "35=5|354=1|355=é|");
+    for (limit, initial_code) in [(512, "dataFraming"), (45, "analysisLimit")] {
+        let body = format!(
+            "35=A|49={}|95={}|96={payload}|",
+            "S".repeat(60),
+            payload.len()
+        );
+        let record = harness::frame("FIX.4.4", &body);
+        let (head, continuation) = record.split_once('\n').unwrap();
+        let options = json!({
+            "capabilities": {},
+            "initializationOptions": {"fix": {"limits": {"lineBytes": limit}}}
+        });
+        let mut client = TestClient::start();
+        client.initialize_with(options.clone());
+        client.did_open(URI, &format!("{head}\n"), 1);
+        let initial = client.wait_for("textDocument/publishDiagnostics");
+        assert_eq!(codes(&initial), [initial_code], "{initial}");
+
+        let tail = format!("{continuation}\n{next}");
+        let at = json!({"line": 1, "character": 0});
+        client.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": URI, "version": 2},
+                "contentChanges": [{"range": {"start": at, "end": at}, "text": tail}]
+            }),
+        );
+        let changed = client.wait_for("textDocument/publishDiagnostics");
+
+        let mut fresh = TestClient::start();
+        fresh.initialize_with(options);
+        fresh.did_open(URI, &format!("{record}\n{next}"), 2);
+        let reopened = fresh.wait_for("textDocument/publishDiagnostics");
+        assert_eq!(changed, reopened, "lineBytes={limit}");
+        let expected = if limit >= head.len() {
+            vec!["dataLength"]
+        } else {
+            vec!["analysisLimit", "dataLength"]
+        };
+        assert_eq!(codes(&changed), expected, "{changed}");
+        assert_eq!(
+            changed["diagnostics"].as_array().unwrap().last().unwrap()["range"]["start"]["line"],
+            2
+        );
+        fresh.shutdown();
+        client.shutdown();
+    }
+}
+
+#[test]
+fn an_uncertain_multiline_tail_resumes_at_the_next_independent_frame() {
+    let next = harness::frame("FIX.4.4", "35=5|354=1|355=é|");
+    for head in [
+        "8=FIX.4.4|9=999|35=A|95=99|96=A".to_owned(),
+        // Both BodyLength declarations locate the same real trailer.
+        {
+            let outer_body = format!(
+                "35=A|95=99|96=A\n9099=inside\n{}",
+                next.rsplit_once("10=").unwrap().0
+            );
+            format!("8=FIX.4.4|9={}|35=A|95=99|96=A", outer_body.len())
+        },
+    ] {
+        let mut client = TestClient::start();
+        open(&mut client, &format!("{head}\n9099=inside\n{next}"));
+        let published = client.wait_for("textDocument/publishDiagnostics");
+        let diagnostics = published["diagnostics"].as_array().unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diag| diag["code"] == "dataFraming" && diag["range"]["start"]["line"] == 0),
+            "{published}"
+        );
+        assert!(!diagnostics
+            .iter()
+            .any(|diag| diag["range"]["start"]["line"] == 1));
+        assert!(diagnostics
+            .iter()
+            .any(|diag| diag["code"] == "dataLength" && diag["range"]["start"]["line"] == 2));
+        client.shutdown();
+    }
+}
+
+#[test]
+fn fixing_a_trailer_on_a_continuation_remeasures_the_earlier_length() {
+    let record = harness::frame("FIX.4.4", "35=A|95=1|96=A\r\n777=X|");
+    let last = record.split_once('\n').unwrap().1;
+    let column = last.find("10=").unwrap() + 3;
+    let digit = &last[column..column + 1];
+    let mut broken = record.clone();
+    let offset = record.len() - last.len() + column;
+    broken.replace_range(offset..offset + 1, "x");
+
+    let mut client = TestClient::start();
+    open(&mut client, &format!("{broken}\n{SOUND}"));
+    let initial = client.wait_for("textDocument/publishDiagnostics");
+    assert_eq!(codes(&initial), ["dataFraming"], "{initial}");
+
+    client.notify("textDocument/didChange", json!({
+        "textDocument": {"uri": URI, "version": 2},
+        "contentChanges": [{
+            "range": { "start": {"line":1, "character":column}, "end":{"line":1, "character":column+1} },
+            "text":digit
+        }]
+    }));
+    let updated = client.wait_for("textDocument/publishDiagnostics");
+    assert_eq!(codes(&updated), ["dataLength"], "{updated}");
+    let finding = &updated["diagnostics"][0];
+    assert_eq!(finding["range"]["start"]["line"], 0);
+    assert!(finding["message"]
+        .as_str()
+        .unwrap()
+        .contains("observed 8 bytes"));
+    client.shutdown();
+}
+
+#[test]
+fn a_plausible_field_after_an_embedded_delimiter_cannot_split_a_bounded_record() {
+    let bad = harness::frame("FIX.4.4", "35=A|95=1|96=X|49=A\nB|99999=FAKE|");
+    let mut client = TestClient::start();
+    open(&mut client, &format!("{bad}\n{SOUND}"));
+    let published = client.wait_for("textDocument/publishDiagnostics");
+    assert_eq!(codes(&published), ["dataFraming"], "{published}");
+    assert_eq!(published["diagnostics"][0]["range"]["start"]["line"], 0);
+    client.shutdown();
+}
+
+#[test]
+fn an_unterminated_scalar_after_data_cannot_introduce_a_fragment_on_the_next_row() {
+    let bad = "8=FIX.4.4|9=999|35=A|95=1|96=X|49=A";
+    let next = harness::frame("FIX.4.4", "35=5|354=1|355=é|");
+    for (gap, next_row) in [("", 1), ("\r\n", 2), ("99999=FAKE|\r\n", 2)] {
+        let mut client = TestClient::start();
+        open(&mut client, &format!("{bad}\r\n{gap}{next}"));
+        let found = client.wait_for("textDocument/publishDiagnostics");
+        assert_eq!(codes(&found), ["dataFraming", "dataLength"], "{found}");
+        assert_eq!(found["diagnostics"][0]["range"]["start"]["line"], 0);
+        assert_eq!(found["diagnostics"][1]["range"]["start"]["line"], next_row);
+        client.shutdown();
+    }
+}
+
+#[test]
+fn a_bounded_multiline_record_over_the_probe_limit_is_skipped_once() {
+    let limit = 45;
+    let payload = "A\r\n99999=inside";
+    let body = format!(
+        "35=A|49={}|95={}|96={payload}|",
+        "s".repeat(60),
+        payload.len()
+    );
+    let oversized = harness::frame("FIX.4.4", &body);
+    let next = harness::frame("FIX.4.4", "35=5|354=1|355=é|");
+    assert!(oversized.find("95=").unwrap() > limit && next.len() <= limit);
+    let mut client = TestClient::start();
+    client.initialize_with(json!({
+        "capabilities": {},
+        "initializationOptions": {"fix": {"limits": {"lineBytes": limit}}}
+    }));
+    client.did_open(URI, &format!("{oversized}\r\n{next}"), 1);
+    let found = client.wait_for("textDocument/publishDiagnostics");
+    assert_eq!(codes(&found), ["analysisLimit", "dataLength"], "{found}");
+    assert_eq!(found["diagnostics"][0]["range"]["start"]["line"], 0);
+    assert_eq!(found["diagnostics"][1]["range"]["start"]["line"], 2);
+    client.shutdown();
+}
+
+#[test]
+fn a_complete_single_row_with_data_preserves_the_following_fragment() {
+    // A bad BodyLength still permits ordinary row diagnostics when CheckSum terminates the row.
+    for ending in ["10=000", "10=000|"] {
+        let single = format!("8=FIX.4.4|9=999|35=A|95=1|96=X|49=A|{ending}");
+        let mut client = TestClient::start();
+        open(&mut client, &format!("{single}\n35=0|"));
+        let published = client.wait_for("textDocument/publishDiagnostics");
+        let diagnostics = published["diagnostics"].as_array().unwrap();
+        assert!(diagnostics
+            .iter()
+            .any(|diag| diag["code"] == "bodyLength" && diag["range"]["start"]["line"] == 0));
+        assert!(diagnostics
+            .iter()
+            .any(|diag| diag["code"] == "beginString" && diag["range"]["start"]["line"] == 1));
+        assert!(!codes(&published).contains(&"dataFraming".into()));
+        client.shutdown();
+    }
+}

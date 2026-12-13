@@ -110,6 +110,7 @@ pub struct CodeMeta {
 /// FIX Latest metadata used to enrich a field's per-version definitions.
 #[derive(Debug, Default)]
 pub struct FieldMeta {
+    pub length_tag: Option<u32>,
     pub name: String,
     pub datatype: String,
     /// Recorded FIX release for this field's introduction; empty when undated.
@@ -167,6 +168,15 @@ pub fn parse_metadata(src: &Source) -> Result<Metadata, ParseError> {
             })
             .collect();
         let field = FieldMeta {
+            length_tag: node
+                .attribute("lengthId")
+                .map(|text| {
+                    text.parse().map_err(|_| ParseError::BadTag {
+                        path: src.path.clone(),
+                        text: text.to_owned(),
+                    })
+                })
+                .transpose()?,
             name: attr(node, "name"),
             datatype: attr(node, "type"),
             added: attr(node, "added"),

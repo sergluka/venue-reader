@@ -88,11 +88,11 @@ input.
 - Retrieved: 2026-09-16
 - Licence: Apache-2.0, © FIX Protocol Ltd. (see `../THIRD_PARTY_LICENSES.txt`)
 - Source SHA-256: `1bf82a22423d6504fbb77c4c8c522a4efefb32aec19b630c138860ccddf8228d`
-- Output SHA-256: `7f44682acd78a7352bddf948835637cf7cdf24bf18299788c87e29aa67681ab3`
+- Output SHA-256: `c40cfc4ecfac1cd5244c780cecb179e7247567080cc5d640804d5423594437a6`
 
 The projection keeps only:
 
-- field id, name, base type, `added`, `addedEP`, `deprecated`, `ownCodeSet`, and
+- field id, name, base type, `lengthId`, `added`, `addedEP`, `deprecated`, `ownCodeSet`, and
   the first non-empty `SYNOPSIS`;
 - per field, each code's value, name, `added`, `addedEP`, `deprecated`, and first
   non-empty `SYNOPSIS` (a code set shared by several fields is listed under each);
@@ -183,6 +183,12 @@ release; the user-defined range), and `cargo test dictionary::standard` pins
 the counts above, so a refreshed source that moves them fails the build or the
 tests rather than changing hover silently. Enum values are not classified yet:
 the value masks above already mix the two witnesses.
+
+The binary record reader uses `lengthId` to resolve the preceding length tag for a
+DATA field. A venue dictionary can supply the same attribute on a QuickFIX
+`<field>` declaration. For example, `<field number="9001" name="VenuePayload"
+type="DATA" lengthId="9102"/>` pairs with the integer length field numbered 9102.
+Both fields must exist in the active dictionary.
 
 ## Test fixtures (`custom/`)
 

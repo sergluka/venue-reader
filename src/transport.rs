@@ -7,11 +7,13 @@
 //! happens only for document-text fields (see [`text_to_bytes`]). Outgoing
 //! messages are plain UTF-8 JSON — never unescaped.
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Start of the reserved byte-escape range: `U+F700..=U+F7FF` maps to bytes `0..=255`.
@@ -25,30 +27,16 @@ const ESCAPE_BASE: u32 = 0xF700;
 /// including a multi-megabyte `didOpen` — is then validated in place and reuses
 /// the reader's allocation instead of being copied.
 pub fn sanitize_incoming_body(bytes: Vec<u8>) -> String {
-    let bytes = match String::from_utf8(bytes) {
-        Ok(text) => return text,
-        Err(e) => e.into_bytes(),
-    };
-    let mut out = String::with_capacity(bytes.len());
-    let mut rest = &bytes[..];
-    loop {
-        match std::str::from_utf8(rest) {
-            Ok(tail) => {
-                out.push_str(tail);
-                return out;
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                // Valid by definition of `valid_up_to`.
-                out.push_str(std::str::from_utf8(&rest[..valid]).unwrap());
-                let bad = e.error_len().unwrap_or(rest.len() - valid);
-                for &b in &rest[valid..valid + bad] {
-                    out.push(escape_byte(b));
-                }
-                rest = &rest[valid + bad..];
-            }
-        }
+    String::from_utf8(bytes).unwrap_or_else(|error| sanitize_invalid_bytes(error.as_bytes()))
+}
+
+fn sanitize_invalid_bytes(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().copied().map(escape_byte));
     }
+    text
 }
 
 /// Recover document bytes from sanitised text: reserved-range scalars become the
@@ -133,6 +121,12 @@ impl WriteJson for Encoded {
 /// array.
 pub enum Outbound {
     Message(Message),
+    /// A worker has already encoded the potentially document-sized request params.
+    EncodedRequest {
+        id: RequestId,
+        method: &'static str,
+        params: Vec<u8>,
+    },
     /// A notification whose params the writer serialises.
     Notification {
         method: &'static str,
@@ -176,6 +170,12 @@ impl Outbound {
     pub fn into_message(self) -> Message {
         match self {
             Outbound::Message(msg) => msg,
+            Outbound::EncodedRequest { id, method, params } => Message::Request(Request {
+                id,
+                method: method.into(),
+                params: serde_json::from_slice(&params)
+                    .expect("worker encoded valid request params"),
+            }),
             Outbound::Notification { method, params } => Message::Notification(Notification {
                 method: method.into(),
                 params: as_value(params.as_ref()).unwrap_or_else(|e| {
@@ -299,6 +299,9 @@ pub fn stdio() -> (Link, TransportThreads) {
         for out in writer_rx {
             let wrote = match &out {
                 Outbound::Message(msg) => write_message(&mut lock, msg),
+                Outbound::EncodedRequest { id, method, params } => {
+                    write_encoded_request(&mut lock, id, method, params)
+                }
                 Outbound::Notification { method, params } => {
                     write_notification(&mut lock, method, params.as_ref())
                 }
@@ -319,7 +322,121 @@ pub fn stdio() -> (Link, TransportThreads) {
 }
 
 fn parse_message(body: Vec<u8>) -> Result<Message, serde_json::Error> {
-    serde_json::from_str::<Message>(&sanitize_incoming_body(body))
+    let (mut message, original) = match std::str::from_utf8(&body) {
+        Ok(valid) => (serde_json::from_str(valid)?, None),
+        Err(_) => {
+            let text = sanitize_invalid_bytes(&body);
+            (serde_json::from_str(&text)?, Some(body.as_slice()))
+        }
+    };
+    if let Message::Notification(note) = &mut message {
+        restore_notification_text(note, original)?;
+    }
+    Ok(message)
+}
+
+fn restore_notification_text(
+    note: &mut Notification,
+    original_wire: Option<&[u8]>,
+) -> Result<(), serde_json::Error> {
+    match note.method.as_str() {
+        "textDocument/didOpen" => {
+            if let Some(Value::String(text)) = note.params.pointer_mut("/textDocument/text") {
+                if contains_reserved(text) {
+                    let wire = original_wire
+                        .map(serde_json::from_slice::<Wire<OpenText>>)
+                        .transpose()?;
+                    restore_document_text(
+                        text,
+                        wire.as_ref().map(|message| &message.params.text_document),
+                    );
+                }
+            }
+        }
+        "textDocument/didChange" => {
+            if let Some(changes) = note
+                .params
+                .get_mut("contentChanges")
+                .and_then(Value::as_array_mut)
+            {
+                let mut wire = None;
+                for (index, change) in changes.iter_mut().enumerate() {
+                    let Some(Value::String(text)) = change.get_mut("text") else {
+                        continue;
+                    };
+                    if contains_reserved(text) {
+                        if wire.is_none() {
+                            wire = original_wire
+                                .map(serde_json::from_slice::<Wire<ChangedText>>)
+                                .transpose()?;
+                        }
+                        restore_document_text(
+                            text,
+                            wire.as_ref()
+                                .map(|message| &message.params.content_changes[index]),
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn restore_document_text(text: &mut String, wire: Option<&WireText<'_>>) {
+    let source = wire.map_or(text.as_bytes(), |original| original.text.as_ref());
+    *text = encode_document_bytes(source);
+}
+
+fn contains_reserved(text: &str) -> bool {
+    has_escape(text) && text.chars().any(is_reserved)
+}
+
+fn is_reserved(scalar: char) -> bool {
+    (ESCAPE_BASE..=ESCAPE_BASE + 0xFF).contains(&u32::from(scalar))
+}
+
+// A JSON byte string resolves JSON escapes while preserving malformed UTF-8 bytes.
+#[derive(Deserialize)]
+struct Wire<T> {
+    params: T,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenText<'a> {
+    #[serde(borrow)]
+    text_document: WireText<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangedText<'a> {
+    #[serde(borrow)]
+    content_changes: Vec<WireText<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WireText<'a> {
+    #[serde(borrow)]
+    text: Cow<'a, [u8]>,
+}
+
+fn encode_document_bytes(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        let mut rest = chunk.valid();
+        while let Some(at) = rest.find(is_reserved) {
+            encoded.push_str(&rest[..at]);
+            let (literal, tail) = rest[at..].split_at(3);
+            encoded.extend(literal.bytes().map(escape_byte));
+            rest = tail;
+        }
+        encoded.push_str(rest);
+        encoded.extend(chunk.invalid().iter().copied().map(escape_byte));
+    }
+    encoded
 }
 
 /// Read one `Content-Length`-framed body. `Ok(None)` on EOF at a frame boundary.
@@ -363,6 +480,18 @@ fn write_framed(w: &mut impl Write, head: &str, body: &[u8]) -> io::Result<()> {
     w.write_all(body)?;
     w.write_all(b"}")?;
     w.flush()
+}
+
+fn write_encoded_request(
+    w: &mut impl Write,
+    id: &RequestId,
+    method: &str,
+    params: &[u8],
+) -> io::Result<()> {
+    let id = serde_json::to_string(id).map_err(io::Error::other)?;
+    let method = serde_json::to_string(method).map_err(io::Error::other)?;
+    let head = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":{method},"params":"#);
+    write_framed(w, &head, params)
 }
 
 fn write_notification(w: &mut impl Write, method: &str, params: &dyn WriteJson) -> io::Result<()> {
@@ -432,9 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn json_escape_pua_maps_to_byte() {
-        // Documented limitation: a genuine U+F781 in text (literal or ``)
-        // recovers as the single byte 0x81 (0xF781 - 0xF700).
+    fn transport_byte_escape_maps_to_byte() {
         assert_eq!(text_to_bytes("\u{F781}"), vec![0x81]);
     }
 
@@ -613,6 +740,30 @@ mod frames {
             .collect();
         assert_eq!(seen, ["first", "a response", "third"]);
     }
+    #[test]
+    fn encoded_apply_edit_request_round_trips_as_one_framed_message() {
+        let id = RequestId::from("apply-7".to_owned());
+        let params = json!({"edit":{"documentChanges":[]},"label":"Repair €"});
+        let mut wire = Vec::new();
+        write_encoded_request(
+            &mut wire,
+            &id,
+            "workspace/applyEdit",
+            &serde_json::to_vec(&params).unwrap(),
+        )
+        .unwrap();
+        let mut input = io::Cursor::new(wire);
+        let frame = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(input.position(), input.get_ref().len() as u64);
+        let Message::Request(request) = parse_message(frame).unwrap() else {
+            panic!("expected request");
+        };
+        assert_eq!(
+            (request.id, request.method.as_str(), request.params),
+            (id, "workspace/applyEdit", params)
+        );
+    }
+
     #[test]
     fn a_written_notification_preserves_encoded_params_bytes() {
         let params = r#"{"token":"symbols-✓\"","value":[ {"name":"keep whitespace"} ]}"#;

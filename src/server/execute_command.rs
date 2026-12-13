@@ -35,6 +35,7 @@ pub const DECODE: &str = "fix.decode";
 pub const USE_DICTIONARY: &str = "fix.useDictionary";
 pub const LIST_DICTIONARIES: &str = "fix.listDictionaries";
 pub const DESCRIBE_OVERRIDES: &str = "fix.describeOverrides";
+pub const REPAIR_DATA_LENGTH: &str = "fix.repairDataLength";
 pub const DESCRIBE_TAG: &str = "fix.describeTag";
 
 const DICTIONARY_RESULT_BYTES: usize = 1024 * 1024;
@@ -231,6 +232,9 @@ impl ServerState {
         &mut self,
         mut params: ExecuteCommandParams,
     ) -> Dispatched {
+        if params.command == REPAIR_DATA_LENGTH {
+            return self.execute_repair_command(params);
+        }
         if params.command == DESCRIBE_OVERRIDES {
             return Dispatched::Now(self.describe_overrides(&params));
         }

@@ -10,6 +10,8 @@
 //! escaping is the protocol boundary's job, so nothing here knows the wire format.
 
 pub mod position;
+pub(crate) mod records;
+pub(crate) use records::{DocumentRecord, RecordIndex};
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -322,6 +324,7 @@ impl fmt::Display for ChangeError {
 }
 
 pub struct Document {
+    pub(crate) record_index: Arc<RecordIndex>,
     pub version: i32,
     pub population: Arc<Population>,
     /// Behind an `Arc` so a snapshot is one refcount bump rather than a copy of
@@ -352,6 +355,7 @@ impl Document {
 
     pub fn open(bytes: &[u8], version: i32, ctx: Arc<Ctx>) -> Document {
         Document {
+            record_index: Arc::default(),
             version,
             population: Arc::default(),
             lines: Arc::new(split_lines(bytes)),
@@ -411,6 +415,7 @@ impl Document {
             self.lines = Arc::new(self.lines.iter().map(|line| line.recycled()).collect());
             self.population.0.store(0, Ordering::Relaxed);
             self.ctx = ctx;
+            self.record_index = Arc::default();
         }
     }
 
@@ -462,6 +467,13 @@ impl Document {
                 edited
             }
         };
+        match edited {
+            Edited::Everything => self.record_index = Arc::default(),
+            Edited::Lines { first, .. } => {
+                RecordIndex::edited(&mut self.record_index, first as usize)
+            }
+            Edited::Nothing => {}
+        }
         self.version = new_version;
         Ok(edited)
     }

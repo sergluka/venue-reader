@@ -464,6 +464,10 @@ pub fn parse_quickfix_bytes(src: &Source) -> Result<ParsedDict, ParseError> {
         }
         let datatype = attr(node, "type");
         let mut def = FieldDef {
+            length_tag: node
+                .attribute("lengthId")
+                .map(|text| parse_tag(text, &src.path))
+                .transpose()?,
             tag,
             name: attr(node, "name"),
             datatype_class: Datatype::of(&datatype),

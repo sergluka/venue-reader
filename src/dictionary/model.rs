@@ -90,6 +90,8 @@ impl Datatype {
 /// A field definition with its enum values nested inside.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FieldDef {
+    /// Explicit lengthId on a DATA field in a venue dictionary.
+    pub length_tag: Option<u32>,
     pub tag: u32,
     pub name: String,
     pub datatype: String,

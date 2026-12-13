@@ -74,6 +74,20 @@ class ExtensionPack(unittest.TestCase):
                 self.assertIn("SideCodeSet = 1", str(refusal.exception))
 
 
+class LengthReference(unittest.TestCase):
+    def test_explicit_nonconsecutive_reference_survives(self):
+        fields = (
+            '<fixr:field id="89" name="Signature" type="data" lengthId="93"/>'
+            '<fixr:field id="93" name="SignatureLength" type="Length"/>'
+        )
+        self.assertIn('type="data" lengthId="93"', emit(checked(document("", fields))))
+
+    def test_dangling_length_reference_is_rejected(self):
+        fields = '<fixr:field id="89" name="Signature" type="data" lengthId="93"/>'
+        with self.assertRaisesRegex(Invalid, "invalid lengthId 93"):
+            checked(document("", fields))
+
+
 class Ownership(unittest.TestCase):
     def test_the_field_the_set_is_named_after_owns_it_and_the_other_does_not(self):
         text = emit(checked(document()))

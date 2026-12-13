@@ -6,6 +6,7 @@
 pub mod decode;
 pub mod integrity;
 mod packed;
+pub mod records;
 pub mod tokenize;
 
 #[cfg(test)]
@@ -19,12 +20,13 @@ use std::sync::Arc;
 
 pub use decode::{decode, decode_non_message, decode_tokenized};
 pub use integrity::Integrity;
+pub use records::{DataLengthCause, DataLengthIssue};
 
 pub use tokenize::{tokenize, tokenize_bounded, FieldSpan, LineKind, LineTokens, SkipReason};
 
 use crate::dictionary::{
-    DictionarySources, EnumIdx, FieldIdx, FieldView, GroupIdx, GroupView, MessageView, MsgIdx,
-    SourceRole, Standard,
+    Datatype, DictionarySources, EnumIdx, FieldIdx, FieldView, GroupIdx, GroupView, MessageView,
+    MsgIdx, SourceRole, Standard,
 };
 use packed::Packed16;
 
@@ -433,6 +435,7 @@ pub enum LineAnalysis {
 /// A decoded FIX line: its fields with their dictionary indices, its
 /// repeating-group instances, and its integrity facts.
 pub struct MessageAnalysis {
+    pub data_length_issues: Box<[DataLengthIssue]>,
     /// Bytes of log prefix skipped before the first field. Spans are absolute,
     /// so this is informational.
     pub prefix_len: ByteOffset,
@@ -450,7 +453,7 @@ pub struct MessageAnalysis {
 }
 
 // The fixed part of every cached message line. `heap_size` counts its vectors.
-const _: () = assert!(std::mem::size_of::<MessageAnalysis>() == 128);
+const _: () = assert!(std::mem::size_of::<MessageAnalysis>() == 144);
 
 // `Line.analysis` is an `OnceLock<Arc<LineAnalysis>>` inside an `Arc<Line>` shared
 // with workers; make a future `Rc`/`Cell` a compile error, not a later surprise.
@@ -488,8 +491,19 @@ impl LineAnalysis {
 }
 
 impl MessageAnalysis {
+    pub fn has_uncertain_data(&self) -> bool {
+        self.data_length_issues
+            .iter()
+            .any(|issue| !issue.cause.is_measured())
+    }
+
     pub fn field_dict(&self, field: &Field) -> Option<&crate::dictionary::Dict> {
         self.sources.source(field.owner()?)
+    }
+
+    pub(crate) fn is_data(&self, field: &Field) -> bool {
+        self.field_definition(field)
+            .is_some_and(|def| def.datatype_class() == Datatype::Data)
     }
 
     pub fn field_definition(&self, field: &Field) -> Option<FieldView<'_>> {
@@ -679,7 +693,8 @@ impl MessageAnalysis {
     }
 
     fn heap_size(&self) -> usize {
-        self.fields.capacity() * std::mem::size_of::<Field>()
+        std::mem::size_of_val(&*self.data_length_issues)
+            + self.fields.capacity() * std::mem::size_of::<Field>()
             + self.groups.capacity() * std::mem::size_of::<GroupInstance>()
     }
 }

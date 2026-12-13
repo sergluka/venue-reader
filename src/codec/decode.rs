@@ -1,7 +1,8 @@
 //! Source-owned field lookup and tolerant repeating-group annotation.
 
 use super::packed::Packed16;
-use super::tokenize::{check_line_bytes, tokenize, LineKind, LineTokens};
+use super::records::{self, DataField};
+use super::tokenize::{check_line_bytes, LineKind, LineTokens};
 use super::{
     Field, GroupInstance, LineAnalysis, MessageAnalysis, MessageRef, Resolution, ResolutionIssue,
     Selector, COUNTER, IN_HEADER, IN_TRAILER, NO_GROUP, SCOPE_MASK,
@@ -14,7 +15,29 @@ pub(crate) const MAX_GROUP_DEPTH: u8 = 32;
 const MAX_GROUP_INSTANCES: usize = Packed16::MAX_VALUE + 1;
 
 pub fn decode(bytes: &[u8], dict: &Dict, version: &Arc<str>) -> LineAnalysis {
-    decode_tokenized(bytes, tokenize(bytes), dict, version)
+    let scanned = records::scan(bytes, u32::MAX, u32::MAX, |tag, _| {
+        if tag != tag::BODY_LENGTH && dict.is_data(tag) {
+            DataField::Data(dict.clone())
+        } else {
+            DataField::Scalar
+        }
+    });
+    let sources = DictionarySources {
+        transport: Some(dict.clone()),
+        application: Some(dict.clone()),
+    };
+    match scanned {
+        Ok(scanned) => scanned.decode(|tokens| {
+            decode_message(
+                bytes,
+                tokens,
+                sources.clone(),
+                version.clone(),
+                Resolution::default(),
+            )
+        }),
+        Err(reason) => LineAnalysis::Skipped(reason),
+    }
 }
 
 pub fn decode_non_message(tokenized: LineTokens) -> LineAnalysis {
@@ -85,6 +108,16 @@ pub fn decode_sources(
     if tokenized.kind != LineKind::Message {
         return decode_non_message(tokenized);
     }
+    decode_message(bytes, &tokenized, sources, version, resolution)
+}
+
+fn decode_message(
+    bytes: &[u8],
+    tokenized: &LineTokens,
+    sources: DictionarySources,
+    version: Arc<str>,
+    resolution: Resolution,
+) -> LineAnalysis {
     let msg_type = tokenized
         .fields
         .iter()
@@ -99,7 +132,7 @@ pub fn decode_sources(
 /// Decode a length-checked message after resolving MsgType(35).
 pub(crate) fn decode_resolved(
     bytes: &[u8],
-    tokenized: LineTokens,
+    tokenized: &LineTokens,
     sources: DictionarySources,
     version: Arc<str>,
     resolution: Resolution,
@@ -122,6 +155,7 @@ pub(crate) fn decode_resolved(
         }
     }
     let mut analysis = MessageAnalysis {
+        data_length_issues: Box::default(),
         prefix_len: tokenized.prefix_len,
         sources,
         version,
@@ -683,7 +717,7 @@ mod tests {
             ("# fix: hover.enabled=false", LineKind::Comment),
             ("prose", LineKind::Other),
         ] {
-            let analysis = decode_non_message(tokenize(line.as_bytes()));
+            let analysis = decode_non_message(crate::codec::tokenize(line.as_bytes()));
             assert!(analysis.message().is_none(), "{line:?}");
             assert_eq!(analysis.kind(), expected, "{line:?}");
         }

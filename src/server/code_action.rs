@@ -1,24 +1,29 @@
 //! Shared range repairs and explicit whole-document fix-all actions.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use lsp_server::{ErrorCode, ResponseError};
-use lsp_types::{CodeActionKind, CodeActionParams, CodeActionTriggerKind, MessageType};
+use lsp_types::{
+    CodeActionKind, CodeActionParams, CodeActionTriggerKind, ExecuteCommandParams, MessageType,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::config_pull::request_failed;
 use super::diagnostics::render;
 use super::dispatch::{BackgroundEvent, BackgroundResult, BackgroundTask, Dispatched, Snapshot};
+use super::execute_command::REPAIR_DATA_LENGTH;
 use super::ServerState;
 use crate::codec::ByteOffset;
-use crate::document::{byte_to_position, Columns, LineNo, LineRange};
+use crate::document::{byte_to_position, Columns, DocumentRecord, LineNo, LineRange};
 use crate::rules::{
-    repair::{repair_line, RepairError, FIX_ALL_TITLE},
+    data_length,
+    repair::{repair_line, repair_line_at, RepairError, FIX_ALL_TITLE},
     Edit,
 };
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ActionData {
     action: String,
@@ -26,6 +31,40 @@ struct ActionData {
     version: i32,
     lifetime: u64,
     repair_generation: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RepairCommand {
+    stamp: ActionData,
+    occurrence: Option<Occurrence>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Occurrence {
+    record: u32,
+    offset: u32,
+}
+
+impl ActionData {
+    fn command(&self, title: &str, occurrence: Option<Occurrence>) -> Value {
+        json!({"title": title, "command": REPAIR_DATA_LENGTH,
+            "arguments": [RepairCommand { stamp: self.clone(), occurrence }]})
+    }
+
+    fn current(&self, state: &ServerState) -> bool {
+        state
+            .docs
+            .get(&self.uri)
+            .is_some_and(|doc| doc.version == self.version)
+            && state.config.lifetimes.get(&self.uri) == Some(&self.lifetime)
+            && state
+                .config
+                .documents
+                .get(&self.uri)
+                .is_some_and(|doc| doc.repair_generation == self.repair_generation)
+    }
 }
 
 impl ServerState {
@@ -38,13 +77,29 @@ impl ServerState {
             .unwrap_or(&self.config.base)
             .limits
             .range_lines;
-        let Some(snapshot) = self.snapshot_for(&params.text_document.uri) else {
+        let Some(mut snapshot) = self.snapshot_for(&params.text_document.uri) else {
             return Dispatched::Now(Ok(json!([])));
+        };
+        let uri = &params.text_document.uri;
+        let stamp = ActionData {
+            action: "fixAll".into(),
+            uri: uri.clone(),
+            version: snapshot.version,
+            lifetime: self.config.lifetimes[uri],
+            repair_generation: self.config.documents[uri].repair_generation,
+        };
+        let guard = if self.client.applies_repairs && snapshot.rules.repairs_data() {
+            Some(stamp.clone())
+        } else {
+            if snapshot.rules.repairs_data() {
+                snapshot.rules = Arc::new(snapshot.rules.without_data_repairs());
+            }
+            None
         };
         params.context.diagnostics = Vec::new();
         let source = wants_fix_all(&params);
         let eager = source
-            && !self.client.defers_action_edits
+            && (!self.client.defers_action_edits || guard.is_some())
             && params.context.only.is_some()
             && params.context.trigger_kind != Some(CodeActionTriggerKind::Automatic);
         if eager {
@@ -57,14 +112,14 @@ impl ServerState {
                 partial: None,
                 repair_range_lines: wants_range(&params).then_some(cap),
                 run: Box::new(move |snapshot, cancelled, emit| {
-                    all_actions(&params, cap, snapshot, cancelled, emit)
+                    all_actions_guarded(&params, cap, snapshot, cancelled, emit, guard.as_ref())
                 }),
             });
         }
         let aggregate = source.then(|| {
             let disabled = if !snapshot.rules.has_repairs() {
                 Some("No automatic repair rules are enabled")
-            } else if !self.client.defers_action_edits {
+            } else if !self.client.defers_action_edits && guard.is_none() {
                 Some("This client cannot resolve fix-all edits; request source.fixAll explicitly")
             } else {
                 None
@@ -76,36 +131,68 @@ impl ServerState {
                     "disabled": { "reason": reason },
                 }));
             }
-            let uri = &params.text_document.uri;
-            Some(json!({
-                "title": FIX_ALL_TITLE,
-                "kind": CodeActionKind::SourceFixAll,
-                "data": ActionData {
-                    action: "fixAll".into(),
-                    uri: uri.clone(),
-                    version: snapshot.version,
-                    lifetime: *self.config.lifetimes.get(uri).expect("open document lifetime"),
-                    repair_generation: self.config.documents.get(uri)
-                        .expect("committed repair configuration").repair_generation,
-                },
-            }))
+            if let Some(guard) = &guard {
+                return Some(json!({
+                    "title": FIX_ALL_TITLE, "kind": CodeActionKind::SourceFixAll,
+                    "command": guard.command(FIX_ALL_TITLE, None),
+                }));
+            }
+            Some(json!({"title": FIX_ALL_TITLE, "kind": CodeActionKind::SourceFixAll, "data": stamp}))
         }).flatten();
+        let range = wants_range(&params)
+            .then(|| requested_lines(&params, cap, &snapshot))
+            .flatten()
+            .filter(|range| !range.is_empty());
+        let cold = range.is_some_and(|range| {
+            if let Some(index) = snapshot.record_index.cached_range(range, &snapshot.lines) {
+                snapshot.record_index = index;
+                false
+            } else {
+                true
+            }
+        });
+        let uri = params.text_document.uri.clone();
+        let work_done = params.work_done_progress_params.work_done_token.clone();
+        let collect = move |snapshot: &Snapshot,
+                            cancelled: &AtomicBool,
+                            warn: &mut dyn FnMut(String)| {
+            let mut actions =
+                match range_actions_guarded(&params, cap, snapshot, cancelled, guard.as_ref()) {
+                    Err(RepairError::Unsafe(message))
+                        if params.context.trigger_kind
+                            == Some(CodeActionTriggerKind::Automatic) =>
+                    {
+                        warn(message);
+                        Vec::new()
+                    }
+                    result => result.map_err(repair_error)?,
+                };
+            actions.extend(aggregate);
+            Ok(Value::Array(actions))
+        };
+        if cold {
+            return Dispatched::Background(BackgroundTask {
+                method: super::method::CODE_ACTION,
+                title: "Find FIX quick fixes",
+                uri,
+                snapshot,
+                work_done,
+                partial: None,
+                repair_range_lines: Some(cap),
+                run: Box::new(move |snapshot, cancelled, emit| {
+                    let actions = collect(snapshot, cancelled, &mut |message| {
+                        emit(BackgroundEvent::LogError(message))
+                    })?;
+                    Ok(serde_json::to_vec(&actions).expect("JSON actions serialize"))
+                }),
+            });
+        }
         Dispatched::Task(
             snapshot,
             Box::new(move |snapshot, notices| {
-                let mut actions =
-                    match range_actions(&params, cap, snapshot, &AtomicBool::new(false)) {
-                        Err(RepairError::Unsafe(message))
-                            if params.context.trigger_kind
-                                == Some(CodeActionTriggerKind::Automatic) =>
-                        {
-                            notices.log(MessageType::Error, &message);
-                            Vec::new()
-                        }
-                        result => result.map_err(repair_error)?,
-                    };
-                actions.extend(aggregate);
-                Ok(Value::Array(actions))
+                collect(snapshot, &AtomicBool::new(false), &mut |message| {
+                    notices.log(MessageType::Error, &message)
+                })
             }),
         )
     }
@@ -115,28 +202,19 @@ impl ServerState {
             Ok(data) => data,
             Err(error) => return Dispatched::Now(Err(error)),
         };
-        let current = self
-            .docs
-            .get(&data.uri)
-            .is_some_and(|document| document.version == data.version)
-            && self.config.lifetimes.get(&data.uri) == Some(&data.lifetime)
-            && self
-                .config
-                .documents
-                .get(&data.uri)
-                .is_some_and(|document| document.repair_generation == data.repair_generation);
-        if !current {
+        if !data.current(self) {
             return Dispatched::Now(Err(super::content_modified(
                 super::method::CODE_ACTION_RESOLVE,
                 "the document or repair configuration has changed",
             )));
         }
-        let Some(snapshot) = self.snapshot_for(&data.uri) else {
+        let Some(mut snapshot) = self.snapshot_for(&data.uri) else {
             return Dispatched::Now(Err(super::content_modified(
                 super::method::CODE_ACTION_RESOLVE,
                 "the document is unavailable",
             )));
         };
+        snapshot.rules = Arc::new(snapshot.rules.without_data_repairs());
         if action.get("edit").is_some() {
             return Dispatched::Now(Ok(action));
         }
@@ -152,11 +230,118 @@ impl ServerState {
                 let mut output = serde_json::to_vec(&action).expect("JSON action serializes");
                 output.pop();
                 output.extend_from_slice(b",\"edit\":");
-                write_workspace_edit(&data.uri, snapshot, cancelled, emit, &mut output)?;
+                write_workspace_edit(&data.uri, snapshot, cancelled, emit, &mut output, None)?;
                 output.push(b'}');
                 Ok(output)
             }),
         })
+    }
+    pub(super) fn execute_repair_command(&mut self, params: ExecuteCommandParams) -> Dispatched {
+        let [argument] = params.arguments.as_deref().unwrap_or_default() else {
+            return Dispatched::Now(Err(invalid_command()));
+        };
+        let Ok(command) = serde_json::from_value::<RepairCommand>(argument.clone()) else {
+            return Dispatched::Now(Err(invalid_command()));
+        };
+        if !self.client.applies_repairs || command.stamp.action != "fixAll" {
+            return Dispatched::Now(Err(invalid_command()));
+        }
+        let stamp = command.stamp;
+        if !stamp.current(self) {
+            return Dispatched::Now(Err(super::content_modified(
+                REPAIR_DATA_LENGTH,
+                "the document or repair configuration has changed",
+            )));
+        }
+        let uri = stamp.uri;
+        let snapshot = self.snapshot_for(&uri).expect("current document");
+        if !snapshot.rules.repairs_data() {
+            return Dispatched::Now(Err(request_failed("DATA length repairs are disabled")));
+        }
+        Dispatched::Background(BackgroundTask {
+            method: REPAIR_DATA_LENGTH,
+            title: "Repair FIX data",
+            uri: uri.clone(),
+            snapshot,
+            work_done: params.work_done_progress_params.work_done_token,
+            partial: None,
+            repair_range_lines: None,
+            run: Box::new(move |snapshot, cancelled, emit| {
+                if let Some(target) = command.occurrence {
+                    let record = snapshot
+                        .record_containing(LineNo::new(target.record), cancelled)
+                        .filter(|record| record.first.raw() == target.record)
+                        .ok_or_else(|| {
+                            if cancelled.load(Ordering::Relaxed) {
+                                repair_error(RepairError::Cancelled)
+                            } else {
+                                invalid_command()
+                            }
+                        })?;
+                    let at = ByteOffset::new(target.offset);
+                    if record.analysis_if_cached().is_some_and(|analysis| {
+                        matches!(&*analysis, crate::codec::LineAnalysis::Skipped(_))
+                    }) {
+                        return Err(request_failed(
+                            "The selected record exceeds the analysis limit",
+                        ));
+                    }
+                    let analysis = crate::ctx::analyze(&record.bytes, &snapshot.ctx);
+                    let measured = analysis.message().is_some_and(|message| {
+                        message
+                            .data_length_issues
+                            .iter()
+                            .any(|issue| issue.range.start == at && issue.cause.is_measured())
+                    });
+                    if !measured {
+                        return Err(super::content_modified(
+                            REPAIR_DATA_LENGTH,
+                            "the measured mismatch is unavailable",
+                        ));
+                    }
+                    let repair = repair_line_at(
+                        &record.bytes,
+                        Some(&analysis),
+                        &snapshot.ctx,
+                        &snapshot.rules,
+                        &snapshot.names,
+                        cancelled,
+                        Some(at),
+                    )
+                    .map_err(repair_error)?
+                    .filter(|repair| {
+                        repair
+                            .diags
+                            .iter()
+                            .any(|diag| diag.rule == data_length::ID && diag.start == at)
+                    })
+                    .ok_or_else(|| request_failed("The selected DATA length cannot be repaired"))?;
+                    let edits =
+                        record_edits(&repair.edits, &record, snapshot).map_err(repair_error)?;
+                    return Ok(serde_json::to_vec(&json!({"label": "Fix DATA length", "edit": {"documentChanges": [{
+                        "textDocument": {"uri": uri, "version": snapshot.version}, "edits": edits
+                    }]}})).expect("workspace edit serializes"));
+                }
+                let mut output = br#"{"label":"Fix all","edit":"#.to_vec();
+                if matches!(
+                    write_workspace_edit(&uri, snapshot, cancelled, emit, &mut output, None)?,
+                    WorkspaceEditOutcome::Written
+                ) {
+                    output.push(b'}');
+                    Ok(output)
+                } else {
+                    Ok(b"null".to_vec())
+                }
+            }),
+        })
+    }
+}
+
+fn invalid_command() -> ResponseError {
+    ResponseError {
+        code: ErrorCode::InvalidParams as i32,
+        message: "Expected a DATA repair command issued by the server".into(),
+        data: None,
     }
 }
 
@@ -194,11 +379,22 @@ fn repair_error(error: RepairError) -> ResponseError {
     }
 }
 
+#[cfg(test)]
 fn range_actions(
     params: &CodeActionParams,
     cap: usize,
     snapshot: &Snapshot,
     cancelled: &AtomicBool,
+) -> Result<Vec<Value>, RepairError> {
+    range_actions_guarded(params, cap, snapshot, cancelled, None)
+}
+
+fn range_actions_guarded(
+    params: &CodeActionParams,
+    cap: usize,
+    snapshot: &Snapshot,
+    cancelled: &AtomicBool,
+    guard: Option<&ActionData>,
 ) -> Result<Vec<Value>, RepairError> {
     let invoked = params.context.trigger_kind != Some(CodeActionTriggerKind::Automatic);
     if !wants_range(params) {
@@ -214,36 +410,85 @@ fn range_actions(
         };
     };
     let mut actions = Vec::new();
+    let mut previous_last = None;
     for number in lines.lines() {
-        let Some(line) = snapshot.line(number) else {
+        if previous_last.is_some_and(|last| number <= last) {
+            continue;
+        }
+        let record = snapshot
+            .record_containing(number, cancelled)
+            .ok_or(RepairError::Cancelled)?;
+        previous_last = Some(record.last);
+        let cached = record.analysis_if_cached();
+        let repair_with = |rules| {
+            repair_line(
+                &record.bytes,
+                cached.as_deref(),
+                &snapshot.ctx,
+                rules,
+                &snapshot.names,
+                cancelled,
+            )
+        };
+        let Some(mut repair) = repair_with(&snapshot.rules)? else {
             continue;
         };
-        let Some(repair) = repair_line(
-            &line.bytes,
-            line.analysis_if_cached().as_deref(),
-            &snapshot.ctx,
-            &snapshot.rules,
-            &snapshot.names,
-            cancelled,
-        )?
-        else {
-            continue;
+        let attached = |diagnostics: &[crate::rules::Diag]| {
+            render(
+                &diagnostics
+                    .iter()
+                    .map(|diag| (record.first, diag))
+                    .collect::<Vec<_>>(),
+                snapshot,
+            )
         };
+        if repair.diags.iter().any(|diag| diag.rule == data_length::ID) {
+            let Some(stamp) = guard else { continue };
+            let start = params.range.start.line;
+            let rows = start..start.saturating_add(lines.len() as u32);
+            let requested =
+                |diag: &crate::rules::Diag| rows.contains(&record.locate(diag.start).0.raw());
+            let before = actions.len();
+            for diag in repair
+                .diags
+                .iter()
+                .filter(|diag| diag.rule == data_length::ID && requested(diag))
+            {
+                let title = format!("Fix DATA length ({})", diag.message);
+                actions.push(json!({
+                    "title": title, "kind": CodeActionKind::QuickFix,
+                    "diagnostics": attached(std::slice::from_ref(diag)),
+                    "isPreferred": true,
+                    "command": stamp.command(&title, Some(Occurrence { record: record.first.raw(), offset: diag.start.raw() })),
+                }));
+            }
+            if actions.len() > before {
+                continue;
+            }
+            // Correcting DATA can incidentally clear the original checksum finding.
+            let independent_rules = snapshot.rules.without_data_repairs();
+            let Some(independent) = repair_with(&independent_rules)? else {
+                continue;
+            };
+            if !independent.diags.iter().any(requested) {
+                continue;
+            }
+            repair = independent;
+        }
         actions.push(json!({
-            "title": repair.title,
-            "kind": CodeActionKind::QuickFix,
-            "diagnostics": render(
-                &repair.diags.iter().map(|diag| (number, diag)).collect::<Vec<_>>(), snapshot),
+            "title": repair.title, "kind": CodeActionKind::QuickFix,
+            "diagnostics": attached(&repair.diags),
             "isPreferred": true,
             "edit": { "documentChanges": [{
                 "textDocument": { "uri": params.text_document.uri, "version": snapshot.version },
-                "edits": as_text_edits(&repair.edits, number, snapshot)?,
+                "edits": record_edits(&repair.edits, &record, snapshot)?,
             }]},
         }));
     }
     Ok(actions)
 }
 
+#[cfg(test)]
 fn all_actions(
     params: &CodeActionParams,
     cap: usize,
@@ -251,10 +496,22 @@ fn all_actions(
     cancelled: &AtomicBool,
     emit: &mut dyn FnMut(BackgroundEvent),
 ) -> BackgroundResult {
+    all_actions_guarded(params, cap, snapshot, cancelled, emit, None)
+}
+
+fn all_actions_guarded(
+    params: &CodeActionParams,
+    cap: usize,
+    snapshot: &Snapshot,
+    cancelled: &AtomicBool,
+    emit: &mut dyn FnMut(BackgroundEvent),
+    guard: Option<&ActionData>,
+) -> BackgroundResult {
     if cancelled.load(Ordering::Relaxed) {
         return Err(repair_error(RepairError::Cancelled));
     }
-    let range = range_actions(params, cap, snapshot, cancelled).map_err(repair_error)?;
+    let range =
+        range_actions_guarded(params, cap, snapshot, cancelled, guard).map_err(repair_error)?;
     let mut output = serde_json::to_vec(&range).expect("JSON actions serialize");
     if !snapshot.rules.has_repairs() {
         return Ok(output);
@@ -271,20 +528,40 @@ fn all_actions(
     serde_json::to_writer(&mut output, &CodeActionKind::SourceFixAll)
         .expect("JSON kind serializes");
     output.extend_from_slice(b",\"edit\":");
-    let any = write_workspace_edit(
+    match write_workspace_edit(
         &params.text_document.uri,
         snapshot,
         cancelled,
         emit,
         &mut output,
-    )?;
-    if any {
-        output.push(b'}');
-    } else {
-        output.truncate(before_all);
+        Some(before_all),
+    )? {
+        WorkspaceEditOutcome::Guarded => {
+            if let Some(stamp) = guard {
+                if !range.is_empty() {
+                    output.push(b',');
+                }
+                serde_json::to_writer(
+                    &mut output,
+                    &json!({
+                        "title": FIX_ALL_TITLE, "kind": CodeActionKind::SourceFixAll,
+                        "command": stamp.command(FIX_ALL_TITLE, None),
+                    }),
+                )
+                .expect("action serializes");
+            }
+        }
+        WorkspaceEditOutcome::Written => output.push(b'}'),
+        WorkspaceEditOutcome::Empty => output.truncate(before_all),
     }
     output.push(b']');
     Ok(output)
+}
+
+enum WorkspaceEditOutcome {
+    Empty,
+    Written,
+    Guarded,
 }
 
 fn write_workspace_edit(
@@ -293,7 +570,8 @@ fn write_workspace_edit(
     cancelled: &AtomicBool,
     emit: &mut dyn FnMut(BackgroundEvent),
     output: &mut Vec<u8>,
-) -> Result<bool, ResponseError> {
+    discard_on_data: Option<usize>,
+) -> Result<WorkspaceEditOutcome, ResponseError> {
     output.extend_from_slice(b"{\"documentChanges\":[{\"textDocument\":");
     serde_json::to_writer(
         &mut *output,
@@ -301,19 +579,18 @@ fn write_workspace_edit(
     )
     .expect("JSON document serializes");
     output.extend_from_slice(b",\"edits\":[");
+    let mut output = Some(output);
     let mut first = None;
     let mut previous = None;
     let mut previous_percentage = 0;
-    for number in snapshot.line_span(0, snapshot.line_count()).lines() {
+    for record in snapshot.records(cancelled) {
+        let number = record.first;
         if cancelled.load(Ordering::Relaxed) {
             return Err(repair_error(RepairError::Cancelled));
         }
-        let Some(line) = snapshot.line(number) else {
-            continue;
-        };
         if let Some(repair) = repair_line(
-            &line.bytes,
-            line.analysis_if_cached().as_deref(),
+            &record.bytes,
+            record.analysis_if_cached().as_deref(),
             &snapshot.ctx,
             &snapshot.rules,
             &snapshot.names,
@@ -325,24 +602,33 @@ fn write_workspace_edit(
             }
             error => repair_error(error),
         })? {
+            if let (Some(buffer), Some(prefix_len)) = (output.as_deref_mut(), discard_on_data) {
+                if repair.diags.iter().any(|diag| diag.rule == data_length::ID) {
+                    // Discovery returns a command but must still reject an unsafe enclosing edit.
+                    buffer.truncate(prefix_len);
+                    output = None;
+                }
+            }
             for edit in &repair.edits {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(repair_error(RepairError::Cancelled));
                 }
-                let start = (number, edit.start);
+                let start = record.locate(edit.start);
                 if let Some(previous) = previous {
-                    append_original(output, snapshot, previous, start, cancelled)?;
+                    append_original(output.as_deref_mut(), snapshot, previous, start, cancelled)?;
                 }
-                if first.is_none() {
-                    first = Some(start);
-                    output.extend_from_slice(b"{\"newText\":\"");
+                if let Some(buffer) = output.as_deref_mut() {
+                    if first.is_none() {
+                        buffer.extend_from_slice(b"{\"newText\":\"");
+                    }
+                    append_string_fragment(buffer, &edit.text);
                 }
-                append_string_fragment(output, &edit.text);
-                previous = Some((number, edit.end));
+                first.get_or_insert(start);
+                previous = Some(record.locate(edit.end));
             }
         }
         let percentage =
-            ((u64::from(number.raw()) + 1) * 100 / u64::from(snapshot.line_count())) as u32;
+            ((u64::from(record.last.raw()) + 1) * 100 / u64::from(snapshot.line_count())) as u32;
         if percentage > previous_percentage {
             emit(BackgroundEvent::Progress {
                 percentage,
@@ -355,35 +641,43 @@ fn write_workspace_edit(
         return Err(repair_error(RepairError::Cancelled));
     }
     if let (Some(first), Some(last)) = (first, previous) {
-        finish_edit(output, snapshot, first, last).map_err(repair_error)?;
+        finish_edit(output.as_deref_mut(), snapshot, first, last).map_err(repair_error)?;
     }
+    let Some(output) = output else {
+        return Ok(WorkspaceEditOutcome::Guarded);
+    };
     output.extend_from_slice(b"]}]}");
-    Ok(first.is_some())
+    Ok(if first.is_some() {
+        WorkspaceEditOutcome::Written
+    } else {
+        WorkspaceEditOutcome::Empty
+    })
 }
 
 fn finish_edit(
-    output: &mut Vec<u8>,
+    output: Option<&mut Vec<u8>>,
     snapshot: &Snapshot,
     first: (LineNo, ByteOffset),
     last: (LineNo, ByteOffset),
 ) -> Result<(), RepairError> {
-    let position = |(number, offset)| {
+    let position = |(number, offset)| -> Result<lsp_types::Position, RepairError> {
         let line = snapshot.line(number).expect("repair line exists");
         let column = byte_to_position(line, offset, snapshot.encoding);
-        Ok::<_, RepairError>(json!({"line": number, "character": edit_column(column)?}))
+        Ok(lsp_types::Position::new(number.raw(), edit_column(column)?))
     };
-    output.extend_from_slice(b"\",\"range\":");
-    serde_json::to_writer(
-        &mut *output,
-        &json!({"start": position(first)?, "end": position(last)?}),
-    )
-    .expect("JSON range serializes");
-    output.push(b'}');
+    let start = position(first)?;
+    let end = position(last)?;
+    if let Some(output) = output {
+        output.extend_from_slice(b"\",\"range\":");
+        serde_json::to_writer(&mut *output, &json!({"start": start, "end": end}))
+            .expect("JSON range serializes");
+        output.push(b'}');
+    }
     Ok(())
 }
 
 fn append_original(
-    output: &mut Vec<u8>,
+    mut output: Option<&mut Vec<u8>>,
     snapshot: &Snapshot,
     start: (LineNo, ByteOffset),
     end: (LineNo, ByteOffset),
@@ -408,12 +702,14 @@ fn append_original(
         };
         let text = std::str::from_utf8(&line.bytes[from..to])
             .map_err(|_| request_failed("Cannot include non-UTF-8 text in a fix-all edit"))?;
-        append_string_fragment(output, text);
-        if number != end.0.raw() {
-            append_string_fragment(
-                output,
-                std::str::from_utf8(line.ending()).expect("ASCII ending"),
-            );
+        if let Some(buffer) = output.as_deref_mut() {
+            append_string_fragment(buffer, text);
+            if number != end.0.raw() {
+                append_string_fragment(
+                    buffer,
+                    std::str::from_utf8(line.ending()).expect("ASCII ending"),
+                );
+            }
         }
     }
     Ok(())
@@ -473,6 +769,31 @@ fn requested_lines(
     };
     let lines = snapshot.line_span(start.line, last);
     (lines.len() <= cap).then_some(lines)
+}
+
+fn record_edits(
+    edits: &[Edit],
+    record: &DocumentRecord<'_>,
+    snapshot: &Snapshot,
+) -> Result<Vec<Value>, RepairError> {
+    if record.first == record.last {
+        return as_text_edits(edits, record.first, snapshot);
+    }
+    let position = |offset| {
+        let (number, relative) = record.locate(offset);
+        let line = snapshot.line(number).expect("record row exists");
+        let character = edit_column(byte_to_position(line, relative, snapshot.encoding))?;
+        Ok::<_, RepairError>(lsp_types::Position::new(number.raw(), character))
+    };
+    edits
+        .iter()
+        .map(|edit| {
+            Ok(json!({
+                "range": { "start": position(edit.start)?, "end": position(edit.end)? },
+                "newText": edit.text,
+            }))
+        })
+        .collect()
 }
 
 /// One line's edits as LSP `TextEdit`s.
@@ -760,6 +1081,17 @@ mod tests {
         }
     }
 
+    fn finish_request(state: &mut ServerState, id: i32) {
+        while state.background.contains(&id.into()) {
+            let report = state
+                .background
+                .reports
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            state.drain_background(report);
+        }
+    }
+
     #[test]
     fn automatic_repair_failure_logs_and_discards_all_actions() {
         use lsp_server::{Message, Request};
@@ -788,6 +1120,7 @@ mod tests {
                 "textDocument/codeAction".into(),
                 request.clone(),
             ));
+            finish_request(&mut state, 1);
             let Message::Response(control) = receiver.try_recv().unwrap() else {
                 panic!("successful repair returns an action without logging");
             };
@@ -802,6 +1135,7 @@ mod tests {
                 "textDocument/codeAction".into(),
                 request,
             ));
+            finish_request(&mut state, 2);
             if trigger == Some(2) {
                 let Message::Notification(log) = receiver.try_recv().unwrap() else {
                     panic!("automatic failure is logged before the response");
@@ -990,7 +1324,137 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_keeps_ordinary_requests_inline_and_never_streams_edit_fragments() {
+    fn a_guarded_action_points_to_a_length_on_a_continuation_row() {
+        let body = "35=5|354=3|355=A\nB|354=1|355=€|";
+        let text = format!("8=FIX.4.4|9={}|{body}10=000|", body.len());
+        let (mut state, uri) = testing::state_with(&text);
+        state.client.takes_actions = true;
+        state.client.applies_repairs = true;
+        let mut request = params(&uri);
+        request.context.only = Some(vec![CodeActionKind::QuickFix]);
+        state
+            .snapshot_for(&uri)
+            .unwrap()
+            .record_containing(LineNo::new(1), &AtomicBool::new(false))
+            .unwrap();
+        let mut actions = |row| {
+            request.range.start = lsp_types::Position::new(row, 0);
+            request.range.end = request.range.start;
+            let Dispatched::Task(snapshot, run) = state.code_action_task_prepared(request.clone())
+            else {
+                panic!("inline range");
+            };
+            run(
+                &snapshot,
+                &mut super::super::dispatch::Notices::collecting(),
+            )
+            .unwrap()
+        };
+        assert_eq!(actions(0), json!([]));
+        let current = actions(1);
+        let action = &current[0];
+        let arguments = &action["command"]["arguments"];
+        assert_eq!(arguments[0]["occurrence"]["record"], 0);
+        let Dispatched::Background(task) = state.execute_command_prepared(
+            serde_json::from_value(json!({
+                "command": REPAIR_DATA_LENGTH, "arguments": arguments,
+            }))
+            .unwrap(),
+        ) else {
+            panic!("command remeasures the current record");
+        };
+        let encoded = (task.run)(&task.snapshot, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let response: Value = serde_json::from_slice(&encoded).unwrap();
+        let edits = response["edit"]["documentChanges"][0]["edits"]
+            .as_array()
+            .unwrap();
+        let digit = edits.iter().find(|edit| edit["newText"] == "3").unwrap();
+        assert_eq!(
+            digit["range"],
+            json!({ "start": {"line":1, "character": 6}, "end": {"line":1, "character": 7} })
+        );
+    }
+
+    fn eager_fix_all_with_intervening_bytes(gap: &[u8]) -> BackgroundTask {
+        let body = "35=5|354=1|355=€|";
+        let mut bytes = format!("8=FIX.4.4|9={}|{body}10=000|\n", body.len()).into_bytes();
+        bytes.extend_from_slice(gap);
+        bytes.extend_from_slice(b"\n8=FIX.4.4|9=1|35=0|10=000|");
+        let (mut state, uri) = testing::state_with("");
+        let document =
+            crate::document::Document::open(&bytes, 1, crate::ctx::Ctx::for_test("FIX.4.4"));
+        state.docs.insert(uri.clone(), document);
+        state.client.takes_actions = true;
+        state.client.applies_repairs = true;
+        let mut request = params(&uri);
+        request.context.only = Some(vec![CodeActionKind::QuickFix, CodeActionKind::SourceFixAll]);
+        let Dispatched::Background(task) = state.code_action_task_prepared(request) else {
+            panic!("an explicit mixed repair request uses the worker");
+        };
+        task
+    }
+
+    #[test]
+    fn guarded_fix_all_keeps_its_response_buffer_small_across_distant_edits() {
+        let gap = "# Unchanged text between repairs.\n".repeat(4096);
+        let task = eager_fix_all_with_intervening_bytes(gap.as_bytes());
+        let result = (task.run)(&task.snapshot, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let actions: Vec<Value> = serde_json::from_slice(&result).unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["kind"], "quickfix");
+        assert_eq!(actions[1]["kind"], "source.fixAll");
+        assert_eq!(actions[1]["command"]["command"], REPAIR_DATA_LENGTH);
+        assert!(actions[1].get("edit").is_none());
+        assert!(
+            result.capacity() < gap.len(),
+            "buffer grew to {} bytes",
+            result.capacity()
+        );
+    }
+
+    #[test]
+    fn guarded_fix_all_rejects_non_utf8_between_later_edits() {
+        let task = eager_fix_all_with_intervening_bytes(b"# raw byte: \xff");
+        let error = (task.run)(&task.snapshot, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RequestFailed as i32);
+        assert!(error.message.contains("non-UTF-8 text in a fix-all edit"));
+    }
+
+    #[test]
+    fn guarded_fix_all_reports_a_later_unsafe_repair() {
+        let mut task =
+            eager_fix_all_with_intervening_bytes(b"8=FIX.4.4|9=1|35=0|58=broken|10=000|");
+        task.snapshot.rules = Arc::new(Registry::of_rules(
+            vec![
+                (&data_length::DataLength, Severity::Error),
+                (&Faulty, Severity::Warning),
+                (&Integrity, Severity::Error),
+            ],
+            None,
+        ));
+        let error = (task.run)(&task.snapshot, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RequestFailed as i32);
+        assert_eq!(
+            error.message,
+            "Line 2: A repair contains an invalid line edit"
+        );
+    }
+
+    #[test]
+    fn guarded_fix_all_honors_cancellation_after_the_data_repair() {
+        let task = eager_fix_all_with_intervening_bytes(b"# between edits");
+        let cancelled = AtomicBool::new(false);
+        let error = (task.run)(&task.snapshot, &cancelled, &mut |event| {
+            if matches!(event, BackgroundEvent::Progress { .. }) {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RequestCanceled as i32);
+    }
+
+    #[test]
+    fn cold_range_actions_use_a_cancellable_worker_and_warm_ranges_stay_inline() {
         let (mut state, uri) = testing::state_with(&testing::heartbeats(5000));
         state.client.takes_actions = true;
         let params = params(&uri);
@@ -1001,6 +1465,22 @@ mod tests {
         assert!(task.partial.is_none());
         let mut ordinary = params;
         ordinary.context.only = None;
+        ordinary.range.start = lsp_types::Position::new(4999, 0);
+        ordinary.range.end = ordinary.range.start;
+        for cancelled in [true, false] {
+            let Dispatched::Background(task) = state.code_action_task_prepared(ordinary.clone())
+            else {
+                panic!("a cold range needs the background worker");
+            };
+            assert!(task.partial.is_none());
+            assert!(task.repair_range_lines.is_some());
+            let result = (task.run)(&task.snapshot, &AtomicBool::new(cancelled), &mut |_| {});
+            if cancelled {
+                assert_eq!(result.unwrap_err().code, ErrorCode::RequestCanceled as i32);
+            } else {
+                assert!(result.is_ok());
+            }
+        }
         assert!(matches!(
             state.code_action_task_prepared(ordinary),
             Dispatched::Task(..)

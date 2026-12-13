@@ -6,6 +6,8 @@
 //! once — a test that only inspected the JSON would pass on edits that do not
 //! actually fix the line.
 
+#[path = "code_action/data_length.rs"]
+mod data_length;
 mod harness;
 
 use std::time::Duration;

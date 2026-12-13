@@ -58,6 +58,7 @@ impl ServerState {
         self.client.range_only_tokens = capabilities::declares_range(&caps);
         self.client.overlaps_tokens = capabilities::overlaps_tokens(&caps);
         self.client.takes_actions = capabilities::offers_code_actions(&caps);
+        self.client.applies_repairs = capabilities::offers_repair_command(&caps);
         self.client.defers_action_edits = capabilities::defers_action_edits(&caps);
         self.client.disabled_actions = caps
             .text_document

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use lsp_server::{RequestId, ResponseError};
 use lsp_types::{ProgressToken, Uri};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::dispatch::{
     Answer, BackgroundEvent, BackgroundResult, BackgroundRun, BackgroundTask, Snapshot,
@@ -248,7 +248,7 @@ fn run(queue: &Queue, sender: &Sender<Report>) {
         }
         let result = super::catch_handler_panic(method, || {
             run(&snapshot, &cancelled, &mut |event| {
-                if progress || matches!(event, BackgroundEvent::Chunk(_)) {
+                if progress || !matches!(event, BackgroundEvent::Progress { .. }) {
                     let _ = report(Event::Emitted(event));
                 }
             })
@@ -285,7 +285,9 @@ impl ServerState {
         let cancelled = Arc::new(AtomicBool::new(false));
         let repair = matches!(
             method,
-            super::method::CODE_ACTION | super::method::CODE_ACTION_RESOLVE
+            super::method::CODE_ACTION
+                | super::method::CODE_ACTION_RESOLVE
+                | super::execute_command::REPAIR_DATA_LENGTH
         );
         let progress = if let Some(token) = work_done {
             BackgroundProgress::Active(Progress::begin(
@@ -411,6 +413,11 @@ impl ServerState {
                 .docs
                 .get(&active.uri)
                 .is_some_and(|doc| doc.version == active.version);
+        let valid = valid
+            && active
+                .repair_configuration
+                .as_ref()
+                .is_none_or(|configuration| configuration.matches(self, &active.uri));
         if !valid {
             let error = super::content_modified(active.method, "the document has changed");
             self.fail_background(generation, "invalidated", error);
@@ -421,6 +428,10 @@ impl ServerState {
                 if let Some(active) = self.background.active.get_mut(&generation) {
                     active.running = true;
                 }
+            }
+            Event::Emitted(BackgroundEvent::LogError(message)) => {
+                super::dispatch::Notices::to(self.sender.clone())
+                    .log(lsp_types::MessageType::Error, &message);
             }
             Event::Emitted(BackgroundEvent::Chunk(value)) => {
                 if let Some(token) = &active.partial {
@@ -468,6 +479,27 @@ impl ServerState {
                         "Failed"
                     });
                 }
+                let result = if active.method == super::execute_command::REPAIR_DATA_LENGTH {
+                    match result {
+                        Ok(Ok(params)) if params != b"null" => {
+                            let method = "workspace/applyEdit";
+                            let request = self.req_queue.outgoing.register(
+                                method.into(),
+                                Value::Null,
+                                super::OutgoingRequest::ApplyRepair { command: active.id },
+                            );
+                            self.sender.send(Outbound::EncodedRequest {
+                                id: request.id,
+                                method,
+                                params,
+                            });
+                            return;
+                        }
+                        other => other,
+                    }
+                } else {
+                    result
+                };
                 self.complete_request(
                     active.id,
                     result.map(|handled| {
@@ -1022,11 +1054,129 @@ mod tests {
     }
 
     #[test]
+    fn eager_mixed_fix_all_can_cancel_inside_cold_trailer_lookahead() {
+        cancel_during_trailer_lookahead(json!(["quickfix", "source.fixAll"]));
+    }
+
+    #[test]
+    fn eager_source_fix_all_can_cancel_inside_cold_trailer_lookahead() {
+        cancel_during_trailer_lookahead(json!(["source.fixAll"]));
+    }
+
+    fn cancel_during_trailer_lookahead(kinds: Value) {
+        const PAUSE_ROW: usize = 16;
+        const LAST_ROW: usize = 128;
+        let (mut state, uri, receiver) = state();
+        state.client.takes_actions = true;
+        let text = format!(
+            "{}\n8=FIX.4.4|9=0|35=A|95=99|96=A\n{}{}",
+            testing::HEARTBEAT.replace("9=57", "9=1"),
+            "fragment\n".repeat(LAST_ROW - 2),
+            testing::HEARTBEAT,
+        );
+        state.on_did_change(json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": text}],
+        }));
+        let (looked_up, visited) = unbounded();
+        let (release, resume) = unbounded();
+        state
+            .snapshot_for(&uri)
+            .unwrap()
+            .record_index
+            .observe_trailer_lookup(move |row| {
+                looked_up.send(row).unwrap();
+                if row == PAUSE_ROW {
+                    resume.recv_timeout(WAIT).expect("release trailer lookup");
+                }
+            });
+        let action = |id: i32, row: usize, only: Value| {
+            Request::new(
+                id.into(),
+                method::CODE_ACTION.into(),
+                json!({
+                    "textDocument": {"uri": uri},
+                    "range": {"start":{"line":row,"character":0}, "end":{"line":row,"character":0}},
+                    "context": {"diagnostics": [], "only": only, "triggerKind": 1},
+                    "partialResultToken": format!("partial-{id}"),
+                }),
+            )
+        };
+        state.on_request(action(1, LAST_ROW, kinds));
+        while visited.recv_timeout(WAIT).expect("cold trailer lookup") != PAUSE_ROW {}
+
+        state.on_request(action(2, 0, json!(["quickfix"])));
+        assert_eq!(queued(&state), 1);
+        state.on_cancel(json!({"id": 1}));
+        release.send(()).unwrap();
+        finish(&mut state);
+        let received = messages(&receiver);
+        response_code(&received, 1, Some(ErrorCode::RequestCanceled as i32));
+        let second = response_code(&received, 2, None);
+        let Message::Response(response) = &received[second] else {
+            unreachable!()
+        };
+        let actions = response
+            .response_result
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0]["edit"]["documentChanges"][0]["edits"].is_array());
+        assert!(!received
+            .iter()
+            .any(|message| matches!(message, Message::Notification(note)
+            if note.method == method::PROGRESS && note.params["token"] == "partial-1")));
+        let last_lookup = visited.try_iter().max().unwrap_or(PAUSE_ROW);
+        assert!(
+            last_lookup <= PAUSE_ROW,
+            "cancelled at row {PAUSE_ROW}, searched through row {last_lookup}"
+        );
+    }
+
+    #[test]
+    fn queued_cold_quick_fixes_respect_cancellation_and_document_changes() {
+        let (mut state, uri, receiver) = state();
+        state.client.takes_actions = true;
+        state.on_did_change(json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": testing::heartbeats(100)}],
+        }));
+        let gate = hold(&mut state, &uri, 1, false);
+        for id in [2, 3] {
+            state.on_request(Request::new(
+                id.into(),
+                method::CODE_ACTION.into(),
+                json!({
+                    "textDocument":{"uri": uri},
+                    "range":{"start":{"line":99,"character":0},"end":{"line":99,"character":0}},
+                    "context":{"diagnostics":[], "only":["quickfix"]},
+                    "workDoneToken": format!("work-{id}")
+                }),
+            ));
+        }
+        assert_eq!(queued(&state), 2);
+        state.on_cancel(json!({"id": 2}));
+        assert_eq!(queued(&state), 1);
+        state.on_did_change(json!({
+            "textDocument": {"uri": uri, "version": 3},
+            "contentChanges": [{"text": testing::HEARTBEAT}],
+        }));
+        assert_eq!(queued(&state), 0);
+        let received = messages(&receiver);
+        terminal(&received, 2, Some(ErrorCode::RequestCanceled as i32));
+        terminal(&received, 3, Some(ErrorCode::ContentModified as i32));
+        gate.send(()).expect("release worker");
+    }
+
+    #[test]
     fn in_flight_edits_close_and_reopen_return_content_modified_without_tokens() {
         for method in [
             method::DOCUMENT_SYMBOL,
             method::CODE_ACTION,
             method::CODE_ACTION_RESOLVE,
+            super::super::execute_command::REPAIR_DATA_LENGTH,
         ] {
             for change in ["edit", "close", "reopen"] {
                 let (mut state, uri, receiver) = state();
@@ -1139,30 +1289,36 @@ mod tests {
     }
 
     #[test]
-    fn configuration_changes_invalidate_running_and_queued_action_resolves() {
-        let (mut state, uri, receiver) = state();
-        let gate = hold_method(&mut state, &uri, 60, false, method::CODE_ACTION_RESOLVE);
-        admit_method(
-            &mut state,
-            &uri,
-            61,
-            false,
+    fn configuration_changes_invalidate_running_and_queued_resolves_and_repair_commands() {
+        for method in [
             method::CODE_ACTION_RESOLVE,
-            Box::new(|_, _, _| panic!("invalidated resolve must not run")),
-        );
-        state.on_did_change_configuration(json!({"settings":{"fix":{
-            "diagnostics":{"rules":{"integrity":false}}
-        }}}));
-        testing::settle(&mut state);
-        let mut received = messages(&receiver);
-        terminal(&received, 60, Some(-32801));
-        terminal(&received, 61, Some(-32801));
-        assert_eq!(queued(&state), 0);
-        gate.send(()).expect("release worker");
-        finish(&mut state);
-        received.extend(messages(&receiver));
-        terminal(&received, 60, Some(-32801));
-        terminal(&received, 61, Some(-32801));
+            super::super::execute_command::REPAIR_DATA_LENGTH,
+        ] {
+            let (mut state, uri, receiver) = state();
+            let gate = hold_method(&mut state, &uri, 60, false, method);
+            admit_method(
+                &mut state,
+                &uri,
+                61,
+                false,
+                method,
+                Box::new(|_, _, _| panic!("invalidated resolve must not run")),
+            );
+            state.on_did_change_configuration(json!({"settings":{"fix":{
+                "diagnostics":{"rules":{"integrity":false}}
+            }}}));
+            testing::settle(&mut state);
+            let mut received = messages(&receiver);
+            terminal(&received, 60, Some(-32801));
+            terminal(&received, 61, Some(-32801));
+            assert_eq!(queued(&state), 0);
+            gate.send(()).expect("release worker");
+            finish(&mut state);
+            received.extend(messages(&receiver));
+            terminal(&received, 60, Some(-32801));
+            terminal(&received, 61, Some(-32801));
+            assert!(!received.iter().any(|message| matches!(message, Message::Request(request) if request.method == "workspace/applyEdit")));
+        }
     }
 
     #[test]

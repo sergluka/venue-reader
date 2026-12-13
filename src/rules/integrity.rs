@@ -64,6 +64,9 @@ impl Rule for Integrity {
     }
 
     fn check(&self, ctx: &LineCtx, severity: Severity) -> Vec<Diag> {
+        if ctx.message.has_uncertain_data() {
+            return Vec::new();
+        }
         let fields = &ctx.message.fields;
         let Some((first, rest)) = fields.split_first() else {
             return Vec::new();
@@ -134,7 +137,10 @@ impl Rule for Integrity {
 }
 
 fn eligible(ctx: &LineCtx) -> bool {
-    if ctx.message.fields.len() < MIN_FIELDS || ctx.message.first(tag::BEGIN_STRING).is_none() {
+    if ctx.message.has_uncertain_data()
+        || ctx.message.fields.len() < MIN_FIELDS
+        || ctx.message.first(tag::BEGIN_STRING).is_none()
+    {
         return false;
     }
     let facts = ctx.integrity();

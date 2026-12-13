@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::codec::LineAnalysis;
 use crate::ctx::Ctx;
-use crate::document::{Line, LineNo, LineRange, Population, PositionEncoding};
+use crate::document::{
+    DocumentRecord, Line, LineNo, LineRange, Population, PositionEncoding, RecordIndex,
+};
 use crate::render::Options;
 use crate::rules::Registry;
 use crate::transport::{Sink, WriteJson};
@@ -21,6 +23,7 @@ use crate::transport::{Sink, WriteJson};
 #[derive(Clone)]
 pub struct Snapshot {
     pub lines: Arc<Vec<Arc<Line>>>,
+    pub(crate) record_index: Arc<RecordIndex>,
     pub encoding: PositionEncoding,
     /// Dictionaries, resolution and fingerprint as one value: separate fields
     /// could be paired wrongly, this cannot be.
@@ -43,6 +46,27 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn record_containing(
+        &self,
+        row: LineNo,
+        cancelled: &AtomicBool,
+    ) -> Option<DocumentRecord<'_>> {
+        self.record_index
+            .containing(row, &self.lines, &self.ctx, cancelled)
+    }
+
+    pub(crate) fn records<'a>(
+        &'a self,
+        cancelled: &'a AtomicBool,
+    ) -> impl Iterator<Item = DocumentRecord<'a>> + 'a {
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let record = self.record_containing(LineNo::new(next), cancelled)?;
+            next = record.last.raw().saturating_add(1);
+            Some(record)
+        })
+    }
+
     /// The line at a number, or nothing when the document is shorter.
     ///
     /// The typed boundary is here rather than on `Document` because this is
@@ -221,6 +245,7 @@ pub enum Dispatched {
 
 /// What a background task says while it runs.
 pub enum BackgroundEvent {
+    LogError(String),
     /// One encoded JSON value, sent as a partial result.
     Chunk(Vec<u8>),
     Progress {
@@ -237,7 +262,7 @@ pub type BackgroundRun = Box<
     dyn FnOnce(&Snapshot, &AtomicBool, &mut dyn FnMut(BackgroundEvent)) -> BackgroundResult + Send,
 >;
 
-/// A whole-document request that runs off the main loop.
+/// Work that can scan beyond the viewport runs off the main loop.
 pub struct BackgroundTask {
     pub method: &'static str,
     /// Title of the work-done progress.
@@ -248,7 +273,7 @@ pub struct BackgroundTask {
     pub work_done: Option<ProgressToken>,
     /// With a token, chunks stream to the client; without one they are dropped.
     pub partial: Option<ProgressToken>,
-    /// Only mixed repair requests depend on the range limit.
+    /// The range limit captured by requests that collect quick fixes.
     pub repair_range_lines: Option<usize>,
     pub run: BackgroundRun,
 }

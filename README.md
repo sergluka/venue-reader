@@ -326,17 +326,17 @@ for recipes based on public documentation.
 ## Diagnostics and quick fixes
 
 Venue Reader flags version and dictionary problems, unknown messages and tags,
-missing envelope fields, and incorrect `BodyLength(9)` or `CheckSum(10)`.
+missing envelope fields, incorrect `BodyLength(9)` or `CheckSum(10)`, and
+framing errors in dictionary-defined binary DATA fields.
 All rules are enabled by default; use `diagnostics.rules` to disable them or
 change their severity.
 
 A quick fix repairs length and checksum together while preserving the separator.
 The standard `source.fixAll` action repairs all eligible issues across the open
-document. Both actions use the same enabled repair rules; currently these repair
-`BodyLength(9)` and `CheckSum(10)`. The ordinary action menu includes fix-all when
-the client supports resolving edits on selection; listing it does not scan the
-whole document. Clients without that support can explicitly request source
-actions for eager calculation.
+document. A DATA quick fix requires an independently measured payload and a
+client that supports versioned workspace edits through `workspace/applyEdit`.
+Selecting the action rechecks the measurement against the current document and
+dictionary. Ambiguous DATA boundaries require manual inspection.
 Try changing `BodyLength(9)` to `1` and `CheckSum(10)` to `000` in the Heartbeat
 above to see it in action.
 
@@ -350,13 +350,14 @@ codes, and repair behavior.
 Features use the client's advertised capabilities. Document symbols require
 `hierarchicalDocumentSymbolSupport`; flat `SymbolInformation` lists are not
 supported. Quick fixes and fix-all require code-action literals and versioned
-document edits. Fix-all discovery additionally uses code-action data and lazy-edit
+document edits. Fix-all discovery can use a guarded repair command or code-action data and lazy-edit
 resolution; clients supporting disabled actions can show why it is unavailable.
 Custom commands return data that the client must display or use.
 
 By default the server analyses physical lines up to 50 MiB and 1,000,000 FIX
 fields. If a line exceeds either limit, the text stays editable and a warning
-at the start of the line identifies the limit. Other lines retain their FIX features.
+at the start of the line identifies the limit. For a bounded multiline DATA record,
+diagnostics apply these limits to the whole record and resume at the next message.
 
 Several features limit their output for large logs. By default, code-lens summaries
 stop above 20,000 document lines. Semantic highlighting has a separate budget

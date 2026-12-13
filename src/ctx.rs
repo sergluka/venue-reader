@@ -1,8 +1,10 @@
 //! Configuration and raw selectors resolve sources before entering the codec.
 
+mod native;
+
 use crate::codec::{
-    decode, decode_non_message, tokenize_bounded, LineAnalysis, LineKind, LineTokens,
-    MessageAnalysis, Resolution, ResolutionIssue, Selector,
+    decode, tokenize_bounded, LineAnalysis, LineKind, LineTokens, MessageAnalysis, Resolution,
+    ResolutionIssue, Selector,
 };
 use crate::config::Config;
 use crate::dictionary::{
@@ -20,6 +22,7 @@ pub struct Ctx {
     fingerprint: u64,
     pub line_bytes: u32,
     pub fields_per_line: u32,
+    data_tags: Vec<u32>,
     registry: Arc<Registry>,
     choice: Option<DictionaryChoice>,
     default_application: Option<ApplicationIdentity>,
@@ -85,7 +88,20 @@ impl Ctx {
         registry: Arc<Registry>,
         choice: Option<DictionaryChoice>,
     ) -> Arc<Ctx> {
+        let mut data_tags: Vec<_> = Dict::bundled_data_tags().collect();
+        for entry in registry
+            .definitions()
+            .iter()
+            .map(|definition| &definition.choice)
+            .chain(choice.iter())
+        {
+            data_tags.extend(entry.transport.custom_data_tags());
+            data_tags.extend(entry.dict.custom_data_tags());
+        }
+        data_tags.sort_unstable();
+        data_tags.dedup();
         Arc::new(Ctx {
+            data_tags,
             line_bytes: config.limits.line_bytes,
             fields_per_line: config.limits.fields_per_line,
             fingerprint: Self::fingerprint_for(config, &registry, choice.as_ref()),
@@ -107,8 +123,46 @@ impl Ctx {
         tokenize_bounded(bytes, self.line_bytes, self.fields_per_line)
     }
     pub(crate) fn line_kind(&self, bytes: &[u8]) -> LineKind {
-        crate::codec::tokenize::line_kind(bytes, self.line_bytes, self.fields_per_line)
+        match crate::codec::tokenize::line_kind(bytes, self.line_bytes, self.fields_per_line) {
+            LineKind::Skipped(crate::codec::SkipReason::FieldsPerLine(_)) => {
+                native::scan(bytes, self).map_or_else(LineKind::Skipped, |scan| scan.tokens.kind)
+            }
+            kind => kind,
+        }
     }
+    fn is_data_tag(&self, tag: u32) -> bool {
+        self.data_tags.binary_search(&tag).is_ok()
+    }
+
+    /// False rules out even a padded or custom DATA tag before decoding a physical row.
+    pub(crate) fn may_contain_data(&self, bytes: &[u8]) -> bool {
+        use crate::codec::tokenize::{parse_tag, MAX_TAG_DIGITS};
+        bytes.split_inclusive(|byte| *byte == b'=').any(|segment| {
+            let Some(before) = segment.strip_suffix(b"=") else {
+                return false;
+            };
+            let start = before
+                .iter()
+                .rposition(|byte| !byte.is_ascii_digit())
+                .map_or(0, |last| last + 1);
+            let digits = &before[start..];
+            !digits.is_empty()
+                && digits.len() <= MAX_TAG_DIGITS
+                && self.is_data_tag(parse_tag(digits))
+        })
+    }
+
+    pub(crate) fn check_limits(&self, bytes: &[u8]) -> Result<(), crate::codec::SkipReason> {
+        use crate::codec::{tokenize, SkipReason};
+        match tokenize::check_limits(bytes, self.line_bytes, self.fields_per_line) {
+            Err(SkipReason::FieldsPerLine(_)) => match native::scan(bytes, self)?.tokens.kind {
+                LineKind::Skipped(reason) => Err(reason),
+                _ => Ok(()),
+            },
+            result => result,
+        }
+    }
+
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
@@ -239,25 +293,31 @@ struct Selectors<'a> {
 }
 
 impl<'a> Selectors<'a> {
-    fn new(bytes: &'a [u8], tokens: &crate::codec::LineTokens) -> Self {
-        let mut values = [Ok(None); tag::IDENTITY_SELECTORS.len()];
-        for field in &tokens.fields {
-            let Some(selector) = Selector::of(field.tag) else {
-                continue;
-            };
-            let index = selector.index();
-            if values[index] != Ok(None) {
-                values[index] = Err(ResolutionIssue::DuplicateSelector(selector));
-                continue;
-            }
-            values[index] =
-                std::str::from_utf8(&bytes[field.value_start.index()..field.value_end.index()])
-                    .ok()
-                    .filter(|value| !value.is_empty())
-                    .map(Some)
-                    .ok_or(ResolutionIssue::InvalidSelector(selector));
+    fn new(bytes: &'a [u8], fields: &[crate::codec::FieldSpan]) -> Self {
+        let mut selectors = Self {
+            values: [Ok(None); tag::IDENTITY_SELECTORS.len()],
+        };
+        for field in fields {
+            selectors.observe(bytes, field);
         }
-        Self { values }
+        selectors
+    }
+
+    fn observe(&mut self, bytes: &'a [u8], field: &crate::codec::FieldSpan) -> bool {
+        let Some(selector) = Selector::of(field.tag) else {
+            return false;
+        };
+        let value = &mut self.values[selector.index()];
+        *value = if *value == Ok(None) {
+            std::str::from_utf8(&bytes[field.value_start.index()..field.value_end.index()])
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(Some)
+                .ok_or(ResolutionIssue::InvalidSelector(selector))
+        } else {
+            Err(ResolutionIssue::DuplicateSelector(selector))
+        };
+        true
     }
 
     fn get(&self, selector: Selector) -> Result<Option<&'a str>, ResolutionIssue> {
@@ -282,11 +342,14 @@ fn effective_identity<'a>(
 }
 
 pub fn analyze(bytes: &[u8], ctx: &Ctx) -> LineAnalysis {
-    let tokens = ctx.tokenize(bytes);
-    if tokens.kind != LineKind::Message {
-        return decode_non_message(tokens);
+    match native::scan(bytes, ctx) {
+        Ok(scanned) => scanned.decode(|tokens| analyze_tokens(bytes, ctx, tokens)),
+        Err(reason) => LineAnalysis::Skipped(reason),
     }
-    let selectors = Selectors::new(bytes, &tokens);
+}
+
+fn analyze_tokens(bytes: &[u8], ctx: &Ctx, tokens: &LineTokens) -> LineAnalysis {
+    let selectors = Selectors::new(bytes, &tokens.fields);
     let (Ok(resolved) | Err(resolved)) = resolve(ctx, &selectors);
     let msg_type = selectors
         .get(Selector::MSG_TYPE)
