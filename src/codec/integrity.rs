@@ -48,33 +48,14 @@ pub(crate) fn compute(bytes: &[u8], fields: &[Field]) -> Integrity {
         .map(wire_length)
         .sum();
 
-    let body_text = body_length.to_string();
-    // With BodyLength(9) absent the checksum still has to account for the `9=<len>|`
-    // that a repaired line would carry.
-    let synthetic_9 = if body_length_field.is_none() {
-        sum_bytes(b"9=") + sum_bytes(body_text.as_bytes()) + SEPARATOR_BYTES
-    } else {
-        0
-    };
-
-    let mut sum = 0u64;
-    for (index, field) in fields.iter().take(body_end).enumerate() {
-        if index == body_first {
-            sum += synthetic_9;
-        }
-        if Some(index) == body_length_field {
-            // The corrected length, not the one written on the line.
-            sum += sum_bytes(&bytes[field.tag_start.index()..field.value_start().index()]);
-            sum += sum_bytes(body_text.as_bytes());
-        } else {
+    let sum: u64 = fields
+        .iter()
+        .take(body_end)
+        .map(|field| {
             let span = field.span();
-            sum += sum_bytes(&bytes[span.start.index()..span.end.index()]);
-        }
-        sum += SEPARATOR_BYTES;
-    }
-    if body_first >= body_end {
-        sum += synthetic_9;
-    }
+            sum_bytes(&bytes[span.start.index()..span.end.index()]) + SEPARATOR_BYTES
+        })
+        .sum();
 
     Integrity {
         begin_string: begin_string.map(|index| index as u32),
@@ -82,6 +63,28 @@ pub(crate) fn compute(bytes: &[u8], fields: &[Field]) -> Integrity {
         check_sum_field: check_sum_field.map(|index| index as u32),
         body_length,
         check_sum: (sum % 256) as u8,
+    }
+}
+
+impl Integrity {
+    pub(crate) fn check_sum_after_length_edit(
+        &self,
+        bytes: &[u8],
+        fields: &[Field],
+        new_length: &str,
+    ) -> u8 {
+        let added = sum_bytes(new_length.as_bytes()) as u8;
+        match self.body_length_field {
+            Some(at) if self.check_sum_field.is_some_and(|end| at >= end) => self.check_sum,
+            Some(at) => {
+                let removed = sum_bytes(fields[at as usize].value(bytes)) as u8;
+                self.check_sum.wrapping_sub(removed).wrapping_add(added)
+            }
+            None => self
+                .check_sum
+                .wrapping_add((sum_bytes(b"9=") + SEPARATOR_BYTES) as u8)
+                .wrapping_add(added),
+        }
     }
 }
 
@@ -144,31 +147,19 @@ mod tests {
     }
 
     #[test]
-    fn bad_body_length_and_checksum_are_both_corrected() {
-        // validation/bad-both.fix: "expected 139" and "expected 213".
+    fn checksum_includes_the_written_body_length() {
         let facts = integ(BAD_BOTH);
         assert_eq!(facts.body_length, 139);
-        assert_eq!(format!("{:03}", facts.check_sum), "213");
+        assert_eq!(facts.check_sum, 111);
     }
 
     #[test]
-    fn a_wrong_body_length_does_not_disturb_the_checksum() {
-        // validation/bad-bodylength.fix carries 9=61 and a CORRECT 10=171: the
-        // checksum is computed over the corrected length, not the written one.
-        let facts = integ(
-            "8=FIX.4.4|9=61|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=171|",
-        );
-        assert_eq!(facts.body_length, 57);
-        assert_eq!(format!("{:03}", facts.check_sum), "171");
-    }
-
-    #[test]
-    fn a_missing_body_length_is_synthesised() {
+    fn a_missing_body_length_contributes_no_bytes() {
         let facts =
             integ("8=FIX.4.4|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=171|");
         assert!(facts.body_length_field.is_none());
         assert_eq!(facts.body_length, 57);
-        assert_eq!(format!("{:03}", facts.check_sum), "171");
+        assert_eq!(facts.check_sum, 200);
     }
 
     #[test]

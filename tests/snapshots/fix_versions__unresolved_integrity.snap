@@ -46,7 +46,7 @@ expression: findings
     "data": {
       "rule": "integrity"
     },
-    "message": "CheckSum is 999, expected 009",
+    "message": "CheckSum is 999, expected 083",
     "range": {
       "end": {
         "character": 33,
@@ -103,7 +103,7 @@ expression: findings
     "data": {
       "rule": "integrity"
     },
-    "message": "CheckSum is 999, expected 141",
+    "message": "CheckSum is 999, expected 215",
     "range": {
       "end": {
         "character": 35,

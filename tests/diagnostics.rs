@@ -56,6 +56,20 @@ fn last_publish(notes: &[(String, Value)], uri: &str) -> Option<Value> {
 }
 
 #[test]
+fn checksum_diagnostics_count_both_leading_zeros_in_body_length() {
+    let padded = SOUND.replace("9=57", "9=0057");
+    let correct = padded.replace("10=171", "10=011");
+    let mut client = TestClient::start();
+    open(&mut client, &format!("{correct}\n{padded}"));
+    let published = client.wait_for("textDocument/publishDiagnostics");
+    assert_eq!(codes(&published), ["checkSum"]);
+    let diagnostic = &published["diagnostics"][0];
+    assert_eq!(diagnostic["range"]["start"]["line"], 1);
+    assert_eq!(diagnostic["message"], "CheckSum is 171, expected 011");
+    client.shutdown();
+}
+
+#[test]
 fn every_missing_envelope_field_is_published_once_under_integrity() {
     let framed = harness::frame("FIX.4.4", "35=0|");
     let lines: Vec<String> = (0..8)
@@ -85,11 +99,15 @@ fn every_missing_envelope_field_is_published_once_under_integrity() {
             .map(|diagnostic| diagnostic["code"].as_str().unwrap())
             .collect();
         actual.sort();
-        let expected: Vec<_> = [(1, "beginString"), (2, "bodyLength"), (4, "checkSum")]
+        let mut expected: Vec<_> = [(1, "beginString"), (2, "bodyLength"), (4, "checkSum")]
             .into_iter()
             .filter(|(bit, _)| present & bit == 0)
             .map(|(_, code)| code)
             .collect();
+        if present == 0b101 {
+            // Removing BodyLength also invalidates the original trailer.
+            expected.push("checkSum");
+        }
         assert_eq!(actual, expected, "{line}");
         for diagnostic in found {
             assert_eq!(diagnostic["data"]["rule"], "integrity");

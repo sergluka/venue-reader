@@ -175,7 +175,12 @@ pub fn repair(ctx: &LineCtx) -> Option<Repair> {
     let mut edits = Vec::new();
 
     let expected = facts.body_length.to_string();
-    match written(ctx, facts.body_length_field, &expected, Compare::Value) {
+    let length_status = written(ctx, facts.body_length_field, &expected, Compare::Value);
+    let check_sum = match length_status {
+        Written::Correct => facts.check_sum,
+        _ => facts.check_sum_after_length_edit(ctx.bytes, fields, &expected),
+    };
+    match length_status {
         Written::Correct => {}
         Written::Wrong { at, .. } => {
             names.push("BodyLength");
@@ -196,7 +201,7 @@ pub fn repair(ctx: &LineCtx) -> Option<Repair> {
         }
     }
 
-    let expected = format!("{:03}", facts.check_sum);
+    let expected = format!("{check_sum:03}");
     match written(ctx, facts.check_sum_field, &expected, Compare::Text) {
         Written::Correct => {}
         Written::Wrong { at, .. } => {
@@ -375,20 +380,20 @@ mod tests {
             .find(|d| d.kind.code.as_ref() == "checkSum")
             .unwrap();
         assert_eq!((sum.start, sum.end), (byte(156), byte(159)));
-        assert_eq!(sum.message, "CheckSum is 001, expected 213");
+        assert_eq!(sum.message, "CheckSum is 001, expected 111");
     }
 
     #[test]
-    fn a_wrong_body_length_alone_does_not_disturb_the_checksum() {
-        // validation/bad-bodylength.fix carries 9=61 and a correct 10=171.
+    fn fixing_body_length_updates_a_previously_valid_checksum() {
         let line =
-            "8=FIX.4.4|9=61|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=171|";
+            "8=FIX.4.4|9=61|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=166|";
         assert_eq!(codes(line), vec!["bodyLength"]);
+        assert_eq!(repaired(line), VALID_HEARTBEAT);
     }
 
     #[test]
     fn a_missing_body_length_is_anchored_on_begin_string() {
-        let line = "8=FIX.4.4|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=171|";
+        let line = "8=FIX.4.4|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=200|";
         let found = diags(line);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind.code.as_ref(), "bodyLength");
@@ -554,17 +559,20 @@ mod tests {
     #[test]
     fn a_zero_padded_body_length_is_the_same_number() {
         let line =
-            "8=FIX.4.4|9=057|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=171|";
+            "8=FIX.4.4|9=057|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=219|";
         assert!(codes(line).is_empty(), "{:?}", codes(line));
         assert_eq!(repair_of(line), None);
+        let stale_sum = line.replace("10=219", "10=171");
+        assert_eq!(codes(&stale_sum), ["checkSum"]);
+        assert_eq!(repaired(&stale_sum), line);
         // Still a number, and still the wrong one.
         let wrong =
             "8=FIX.4.4|9=056|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=171|";
-        assert_eq!(codes(wrong), vec!["bodyLength"]);
+        assert_eq!(codes(wrong), vec!["bodyLength", "checkSum"]);
         // And a value that is no number at all disagrees rather than crashing.
         let junk =
             "8=FIX.4.4|9=x7|35=0|34=1|49=CLIENT1|56=BROKER1|52=20251026-09:02:00.000|10=171|";
-        assert_eq!(codes(junk), vec!["bodyLength"]);
+        assert_eq!(codes(junk), vec!["bodyLength", "checkSum"]);
     }
 
     /// CheckSum is three characters by specification, so its width is part of

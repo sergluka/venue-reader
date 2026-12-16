@@ -28,7 +28,7 @@ expression: last
       "data": {
         "rule": "integrity"
       },
-      "message": "CheckSum is 001, expected 213",
+      "message": "CheckSum is 001, expected 111",
       "range": {
         "end": {
           "character": 159,
