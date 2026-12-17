@@ -1,18 +1,18 @@
 //! Source-owned field lookup and tolerant repeating-group annotation.
 
-use super::packed::Packed16;
 use super::records::{self, DataField};
 use super::tokenize::{check_line_bytes, LineKind, LineTokens};
 use super::{
-    Field, GroupInstance, LineAnalysis, MessageAnalysis, MessageRef, Resolution, ResolutionIssue,
-    Selector, COUNTER, IN_HEADER, IN_TRAILER, NO_GROUP, SCOPE_MASK,
+    EntryOrdinal, Field, GroupInstance, GroupInstanceIdx, LineAnalysis, MessageAnalysis,
+    MessageFieldIdx, MessageRef, Resolution, ResolutionIssue, Selector, SkipReason, COUNTER,
+    IN_HEADER, IN_TRAILER, SCOPE_MASK,
 };
 use crate::dictionary::{Dict, DictionarySources, FieldIdx, GroupIdx, MsgIdx, SourceRole};
 use crate::tag;
 use std::sync::Arc;
 
 pub(crate) const MAX_GROUP_DEPTH: u8 = 32;
-const MAX_GROUP_INSTANCES: usize = Packed16::MAX_VALUE + 1;
+const MAX_GROUP_INSTANCES: usize = GroupInstanceIdx::CAPACITY;
 
 pub fn decode(bytes: &[u8], dict: &Dict, version: &Arc<str>) -> LineAnalysis {
     let scanned = records::scan(bytes, u32::MAX, u32::MAX, |tag, _| {
@@ -108,7 +108,16 @@ pub fn decode_sources(
     if tokenized.kind != LineKind::Message {
         return decode_non_message(tokenized);
     }
+    if let Err(reason) = check_field_count(tokenized.fields.len()) {
+        return LineAnalysis::Skipped(reason);
+    }
     decode_message(bytes, &tokenized, sources, version, resolution)
+}
+
+fn check_field_count(count: usize) -> Result<(), SkipReason> {
+    u32::try_from(count)
+        .map(|_| ())
+        .map_err(|_| SkipReason::FieldsPerLine(u32::MAX))
 }
 
 fn decode_message(
@@ -374,7 +383,7 @@ impl Annotator<'_> {
                 );
                 at = match group {
                     Some(group) => {
-                        self.group(owner, GroupIdx(group), at, NO_GROUP, 1, flags & SCOPE_MASK)
+                        self.group(owner, GroupIdx(group), at, None, 1, flags & SCOPE_MASK)
                     }
                     None => at + 1,
                 };
@@ -391,7 +400,7 @@ impl Annotator<'_> {
         owner: SourceRole,
         group: GroupIdx,
         count_at: usize,
-        parent_idx: u32,
+        parent_idx: Option<GroupInstanceIdx>,
         depth: u8,
         flags: u8,
     ) -> usize {
@@ -403,18 +412,20 @@ impl Annotator<'_> {
             .and_then(|text| text.parse::<u32>().ok())
             .unwrap_or(0);
         let mut at = count_at + 1;
+        let count_field_idx = MessageFieldIdx::from_index(count_at);
         for entry in 1..=count {
             if at >= self.fields.len() || self.groups.len() >= MAX_GROUP_INSTANCES {
                 break;
             }
-            let instance = self.groups.len() as u32;
+            let instance = GroupInstanceIdx::new(self.groups.len()).expect("group limit checked");
+            let first_field = MessageFieldIdx::from_index(at);
             self.groups.push(GroupInstance {
                 group,
                 owner,
-                entry,
-                count_field_idx: count_at as u32,
-                first_field: at as u32,
-                last_field: at as u32,
+                entry: EntryOrdinal::new(entry).expect("entries start at one"),
+                count_field_idx,
+                first_field,
+                last_field: first_field,
                 parent_idx,
                 depth,
             });
@@ -423,7 +434,7 @@ impl Annotator<'_> {
                 self.groups.pop();
                 break;
             }
-            self.groups[instance as usize].last_field = (next - 1) as u32;
+            self.groups[instance.index()].last_field = MessageFieldIdx::from_index(next - 1);
             at = next;
         }
         at
@@ -434,7 +445,7 @@ impl Annotator<'_> {
         owner: SourceRole,
         group: GroupIdx,
         start: usize,
-        instance: u32,
+        instance: GroupInstanceIdx,
         depth: u8,
         flags: u8,
     ) -> (usize, bool) {
@@ -460,7 +471,14 @@ impl Annotator<'_> {
             );
             self.fields[at].set_group(instance);
             at = match member.group() {
-                Some(nested) => self.group(owner, GroupIdx(nested), at, instance, depth + 1, flags),
+                Some(nested) => self.group(
+                    owner,
+                    GroupIdx(nested),
+                    at,
+                    Some(instance),
+                    depth + 1,
+                    flags,
+                ),
                 None => at + 1,
             };
             consumed = true;
@@ -473,57 +491,37 @@ mod tests {
     use super::*;
     use crate::codec::byte;
 
-    /// The annotator must never create an instance whose index cannot be
-    /// packed, because `Field::group` would then read as "no group" and the
-    /// fields would silently detach from their entry — and it must not stop one
-    /// instance early either, which is the easier mistake while rewriting a cap.
     #[test]
-    fn the_last_group_instance_is_still_addressable() {
-        assert_eq!(
-            MAX_GROUP_INSTANCES,
-            u16::MAX as usize,
-            "the cap does not move"
-        );
-        let highest = MAX_GROUP_INSTANCES as u32 - 1;
-        assert_eq!(highest, Packed16::MAX_VALUE as u32);
-        assert_eq!(Packed16::pack(highest).get(), Some(highest));
+    fn external_token_count_must_fit_the_field_domain() {
+        assert_eq!(check_field_count(u32::MAX as usize), Ok(()));
+        if let Some(over) = (u32::MAX as usize).checked_add(1) {
+            assert_eq!(
+                check_field_count(over),
+                Err(SkipReason::FieldsPerLine(u32::MAX))
+            );
+        }
     }
 
-    /// The test above is arithmetic on constants: it would pass unchanged if
-    /// the annotator stopped early or flipped its comparison. This one runs the
-    /// guard. ~400 KB of generated line, which is what a `MAX_GROUP_INSTANCES`
-    /// boundary costs; there is no smaller way to reach it.
     #[test]
     fn the_annotator_fills_the_group_index_space_exactly() {
-        let count = MAX_GROUP_INSTANCES;
-        let mut line = format!("8=FIX.4.4|35=W|55=X|268={count}");
-        for _ in 0..count {
-            line.push_str("|269=0");
-        }
-        let dict = Dict::Static(crate::dictionary::bundled(
-            crate::dictionary::Version::Fix44,
-        ));
-        let version: Arc<str> = Arc::from("FIX.4.4");
-        let analysis = decode(line.as_bytes(), &dict, &version);
-        let message = analysis.message().expect("a message");
-        assert_eq!(message.groups.len(), count, "every instance is recorded");
-        assert_eq!(
-            message.fields.last().expect("a trailing 269").group_idx(),
-            Some(Packed16::MAX_VALUE as u32),
-            "and the last one is addressable, not \"no group\""
-        );
-        // And the span covers what was annotated: the shortfall at a cap is
-        // visible as a range that stops early, not as a group that swallows the
-        // unmarked tail.
+        assert_eq!(MAX_GROUP_INSTANCES, 65_535);
+        let highest = GroupInstanceIdx::new(65_534).unwrap();
+        assert_eq!(highest.index(), 65_534);
+        assert_eq!(GroupInstanceIdx::new(65_535), None);
+        let line = format!("8=FIX.4.4|35=W|55=X|268=65536{}", "|269=0".repeat(65_536));
+        let message = decode_as_44(&line);
+        assert_eq!(message.groups.len(), MAX_GROUP_INSTANCES);
+        let (tail, accepted) = message.fields.split_last().unwrap();
+        let last = accepted.last().unwrap();
+        assert_eq!(last.group_idx(), Some(highest));
+        assert_eq!(message.group_instance(highest).entry.get(), 65_535);
+        assert_eq!(tail.group_idx(), None);
         let spans = message.group_spans();
-        let last = message.fields.last().expect("a trailing 269");
-        assert_eq!(
-            spans.instance(Packed16::MAX_VALUE as u32),
-            Some(last.span())
-        );
-        let group = spans.group(3).expect("the 268 occurrence");
-        assert_eq!(group.end, last.value_end(), "and stops where marking did");
+        assert_eq!(spans.instance(highest), Some(last.span()));
+        let group = spans.group(MessageFieldIdx::from_index(3)).unwrap();
+        assert_eq!(group.end, last.value_end());
     }
+
     use crate::dictionary::{bundled, parse_quickfix, Version};
     use proptest::prelude::*;
     use std::path::Path;
@@ -626,7 +624,7 @@ mod tests {
             Some("NoPartyIDs/1/NoPartySubIDs/2/PartySubID")
         );
         let deepest = analysis.fields[9].group_idx().unwrap();
-        assert_eq!(analysis.groups[deepest as usize].depth, 2);
+        assert_eq!(analysis.group_instance(deepest).depth, 2);
         assert_eq!(analysis.ancestors(&analysis.fields[9]).len(), 2);
     }
 
@@ -994,14 +992,14 @@ mod tests {
             };
             for field in &analysis.fields {
                 if let Some(group) = field.group_idx() {
-                    prop_assert!((group as usize) < analysis.groups.len());
+                    prop_assert!(group.index() < analysis.groups.len());
                 }
             }
             for instance in &analysis.groups {
-                prop_assert!((instance.count_field_idx as usize) < analysis.fields.len());
+                prop_assert!(instance.count_field_idx.index() < analysis.fields.len());
                 if let Some(parent) = instance.parent_idx() {
-                    prop_assert!((parent as usize) < analysis.groups.len());
-                    prop_assert!(analysis.groups[parent as usize].depth < instance.depth);
+                    prop_assert!(parent.index() < analysis.groups.len());
+                    prop_assert!(analysis.group_instance(parent).depth < instance.depth);
                 }
                 prop_assert!(instance.depth <= MAX_GROUP_DEPTH);
             }
@@ -1024,10 +1022,10 @@ mod tests {
         use crate::codec::{ByteOffset, GroupInstance};
         use std::ops::Range;
 
-        fn instance(line: &str, at: u32) -> Range<ByteOffset> {
+        fn instance(line: &str, at: usize) -> Range<ByteOffset> {
             decode_as_44(line)
                 .group_spans()
-                .instance(at)
+                .instance(GroupInstanceIdx::new(at).unwrap())
                 .expect("a span")
         }
 
@@ -1053,8 +1051,14 @@ mod tests {
                 "802, the parent's last field of its own"
             );
             let spans = analysis.group_spans();
-            assert_eq!(spans.instance(0), Some(byte(21)..byte(70)));
-            assert_eq!(spans.instance(2), Some(byte(58)..byte(70)));
+            assert_eq!(
+                spans.instance(GroupInstanceIdx::new(0).unwrap()),
+                Some(byte(21)..byte(70))
+            );
+            assert_eq!(
+                spans.instance(GroupInstanceIdx::new(2).unwrap()),
+                Some(byte(58)..byte(70))
+            );
         }
 
         /// A group's span starts at its count tag, which is deliberately not
@@ -1064,7 +1068,10 @@ mod tests {
             let line = "8=FIX.4.4|35=D|453=2|448=A|447=D|452=1|448=B|447=D|452=2|54=1";
             let analysis = decode_as_44(line);
             assert_eq!(analysis.fields[2].span(), byte(15)..byte(20), "453");
-            assert_eq!(analysis.group_spans().group(2), Some(byte(15)..byte(56)));
+            assert_eq!(
+                analysis.group_spans().group(MessageFieldIdx::from_index(2)),
+                Some(byte(15)..byte(56))
+            );
         }
 
         /// Why a group is keyed by its count field and not by `GroupIdx`: one
@@ -1107,7 +1114,11 @@ mod tests {
             ] {
                 let analysis = decode_as_44(line);
                 assert!(analysis.groups.is_empty(), "{line}");
-                assert_eq!(analysis.group_spans().group(3), None, "{line}");
+                assert_eq!(
+                    analysis.group_spans().group(MessageFieldIdx::from_index(3)),
+                    None,
+                    "{line}"
+                );
             }
         }
 
@@ -1117,7 +1128,12 @@ mod tests {
             let line = "8=FIX.4.4|35=W|55=X|268=5|269=0|270=1.5|10=000";
             let analysis = decode_as_44(line);
             assert_eq!(analysis.groups.len(), 1, "one entry, not five");
-            assert_eq!(analysis.group_spans().instance(0), Some(byte(26)..byte(39)));
+            assert_eq!(
+                analysis
+                    .group_spans()
+                    .instance(GroupInstanceIdx::new(0).unwrap()),
+                Some(byte(26)..byte(39))
+            );
         }
 
         /// A group does not resume after a non-member, and neither does its
@@ -1129,7 +1145,10 @@ mod tests {
             let analysis = decode_as_44(line);
             let trailing = analysis.fields.iter().rfind(|f| f.tag == 269).expect("269");
             assert_eq!(trailing.group_idx(), None, "the second 269 is in no entry");
-            let span = analysis.group_spans().instance(0).expect("a span");
+            let span = analysis
+                .group_spans()
+                .instance(GroupInstanceIdx::new(0).unwrap())
+                .expect("a span");
             assert!(
                 span.end <= trailing.tag_start,
                 "the span stops before it: {span:?}"
@@ -1149,8 +1168,8 @@ mod tests {
             for (at, instance) in analysis.groups.iter().enumerate() {
                 if let Some(parent) = instance.parent_idx() {
                     assert!(
-                        (parent as usize) < at,
-                        "instance {at} has parent {parent}, which is not earlier"
+                        parent.index() < at,
+                        "instance {at} has parent {parent:?}, which is not earlier"
                     );
                 }
             }

@@ -12,7 +12,7 @@ static ALLOCATOR: allocations::CountingAllocator = allocations::CountingAllocato
 use common::{context, corpus};
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
-use venue_reader::codec::LineAnalysis;
+use venue_reader::codec::{LineAnalysis, MessageFieldIdx};
 use venue_reader::ctx::analyze;
 use venue_reader::render::{hover, summary, Options};
 
@@ -146,7 +146,8 @@ fn throughput(c: &mut Criterion) {
         b.iter(|| {
             let mut length = 0usize;
             for at in 0..message.fields.len() {
-                length += hover(line, message, at, &options, None).map_or(0, |text| text.len());
+                let index = MessageFieldIdx::new(at).unwrap();
+                length += hover(line, message, index, &options, None).map_or(0, |text| text.len());
             }
             length
         })

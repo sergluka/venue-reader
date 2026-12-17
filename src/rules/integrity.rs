@@ -2,6 +2,7 @@
 //! Repairs keep BodyLength(9) and CheckSum(10) consistent without guessing BeginString(8).
 
 use super::{Diag, DiagnosticKind, Edit, Fixability, LineCtx, Precondition, Repair, Rule};
+use crate::codec::MessageFieldIdx;
 use crate::config::Severity;
 use crate::tag;
 
@@ -156,7 +157,7 @@ fn eligible(ctx: &LineCtx) -> bool {
         || ctx
             .message
             .fields
-            .get(facts.begin_string.map_or(0, |at| at + 1) as usize)
+            .get(facts.begin_string.map_or(0, |at| at.index() + 1))
             .is_some()
 }
 
@@ -178,7 +179,7 @@ pub fn repair(ctx: &LineCtx) -> Option<Repair> {
     let length_status = written(ctx, facts.body_length_field, &expected, Compare::Value);
     let check_sum = match length_status {
         Written::Correct => facts.check_sum,
-        _ => facts.check_sum_after_length_edit(ctx.bytes, fields, &expected),
+        _ => facts.check_sum_after_length_edit(ctx.bytes, ctx.message, &expected),
     };
     match length_status {
         Written::Correct => {}
@@ -189,7 +190,7 @@ pub fn repair(ctx: &LineCtx) -> Option<Repair> {
         Written::Missing => {
             // Not where the diagnostic points: that is BeginString(8), and the field
             // belongs after it — where the arithmetic already assumes it is.
-            let body_first = facts.begin_string.map_or(0, |at| at + 1) as usize;
+            let body_first = facts.begin_string.map_or(0, |at| at.index() + 1);
             // Nothing to insert before: too broken to reason about.
             let anchor = fields.get(body_first)?;
             names.push("BodyLength");
@@ -266,19 +267,22 @@ enum Written<'a> {
     Correct,
     /// `at` is the field, `text` what it writes — empty when the value is not
     /// UTF-8, which is a disagreement rather than a reason to give up.
-    Wrong { at: u32, text: &'a str },
+    Wrong { at: MessageFieldIdx, text: &'a str },
     /// The tag is absent. Where it is reported and where it would be inserted
     /// are different fields; the callers decide which they need.
     Missing,
 }
 
-fn written<'a>(ctx: &LineCtx<'a>, at: Option<u32>, expected: &str, how: Compare) -> Written<'a> {
+fn written<'a>(
+    ctx: &LineCtx<'a>,
+    at: Option<MessageFieldIdx>,
+    expected: &str,
+    how: Compare,
+) -> Written<'a> {
     let Some(at) = at else {
         return Written::Missing;
     };
-    let text = ctx.message.fields[at as usize]
-        .text(ctx.bytes)
-        .unwrap_or_default();
+    let text = ctx.message.field(at).text(ctx.bytes).unwrap_or_default();
     let agrees = match how {
         // A value that is not a number disagrees, rather than being a reason
         // to give up.
@@ -294,8 +298,8 @@ fn written<'a>(ctx: &LineCtx<'a>, at: Option<u32>, expected: &str, how: Compare)
     }
 }
 
-fn replacing(ctx: &LineCtx, at: u32, text: String) -> Edit {
-    let field = &ctx.message.fields[at as usize];
+fn replacing(ctx: &LineCtx, at: MessageFieldIdx, text: String) -> Edit {
+    let field = ctx.message.field(at);
     Edit {
         start: field.value_start(),
         end: field.value_end(),
@@ -308,7 +312,7 @@ struct Claim<'a> {
     cause: Cause,
     name: &'a str,
     /// Where the tag is written, when it is.
-    at: Option<u32>,
+    at: Option<MessageFieldIdx>,
     expected: &'a str,
     compare: Compare,
     severity: Severity,
@@ -319,7 +323,7 @@ impl Claim<'_> {
         let Written::Wrong { at, text } = written(ctx, self.at, self.expected, self.compare) else {
             return None;
         };
-        let field = &ctx.message.fields[at as usize];
+        let field = ctx.message.field(at);
         Some(Diag {
             kind: self.cause.into(),
             rule: Integrity.id(),
@@ -381,6 +385,18 @@ mod tests {
             .unwrap();
         assert_eq!((sum.start, sum.end), (byte(156), byte(159)));
         assert_eq!(sum.message, "CheckSum is 001, expected 111");
+    }
+
+    #[test]
+    fn duplicate_envelope_fields_only_use_the_first_occurrences() {
+        let line = "8=FIX.4.4|9=0|35=0|9=77|10=000|10=222|";
+        let ranges: Vec<_> = diags(line)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.rule == "integrity")
+            .map(|diagnostic| (diagnostic.start, diagnostic.end))
+            .collect();
+        assert_eq!(ranges, [(byte(12), byte(13)), (byte(27), byte(30))]);
+        assert_eq!(repaired(line), "8=FIX.4.4|9=10|35=0|9=77|10=180|10=222|");
     }
 
     #[test]

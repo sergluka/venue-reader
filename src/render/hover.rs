@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::codec::MessageAnalysis;
+use crate::codec::{MessageAnalysis, MessageFieldIdx};
 use crate::dictionary::{
     bundled, reference_message_source, reference_source, standard, Dict, EnumIdx, FieldIdx,
     Lifecycle, MessageView, Standard, Version,
@@ -15,11 +15,11 @@ use super::Options;
 pub fn hover(
     line: &[u8],
     analysis: &MessageAnalysis,
-    at: usize,
+    at: MessageFieldIdx,
     options: &Options,
     label: Option<&str>,
 ) -> Option<String> {
-    let field = analysis.fields.get(at)?;
+    let field = analysis.get_field(at)?;
     let dict = analysis.field_dict(field);
     let version = analysis.field_version(field);
     let against = version.and_then(Version::parse);
@@ -342,7 +342,7 @@ mod tests {
     use crate::dictionary::newest_defining;
 
     /// The line, its analysis under `ctx`, and the index of the field carrying `tag`.
-    fn at_tag_in(ctx: &Ctx, line: &str, tag: u32) -> (Vec<u8>, MessageAnalysis, usize) {
+    fn at_tag_in(ctx: &Ctx, line: &str, tag: u32) -> (Vec<u8>, MessageAnalysis, MessageFieldIdx) {
         let bytes = line.as_bytes().to_vec();
         let LineAnalysis::Message(message) = analyze(&bytes, ctx) else {
             panic!("the fixture is a message");
@@ -352,10 +352,10 @@ mod tests {
             .iter()
             .position(|field| field.tag == tag)
             .unwrap_or_else(|| panic!("tag {tag} is on the line"));
-        (bytes, message, at)
+        (bytes, message, MessageFieldIdx::from_index(at))
     }
 
-    fn at_tag(line: &str, version: &str, tag: u32) -> (Vec<u8>, MessageAnalysis, usize) {
+    fn at_tag(line: &str, version: &str, tag: u32) -> (Vec<u8>, MessageAnalysis, MessageFieldIdx) {
         at_tag_in(&Ctx::for_test(version), line, tag)
     }
 
@@ -683,7 +683,12 @@ mod tests {
         let LineAnalysis::Message(message) = analyze(&bytes, &Ctx::for_test("FIX.4.4")) else {
             panic!("a message");
         };
-        let at = message.fields.iter().position(|f| f.tag == 49).expect("49");
+        let at = message
+            .fields
+            .iter()
+            .position(|f| f.tag == 49)
+            .map(MessageFieldIdx::from_index)
+            .expect("49");
         let hover = hover(&bytes, &message, at, &Options::default(), None).expect("49 is known");
         assert!(hover.contains("Value: `"), "{hover}");
     }
@@ -1222,6 +1227,7 @@ mod tests {
                 .fields
                 .iter()
                 .position(|field| field.tag == 20001)
+                .map(MessageFieldIdx::from_index)
                 .unwrap();
             assert!(hover(&bytes, &message, at, &Options::default(), Some("selected")).is_none());
         }

@@ -1,6 +1,7 @@
 use super::decode::decode_sources;
 use super::{
-    tokenize, Field, LineAnalysis, MessageAnalysis, Resolution, ResolutionIssue, Selector,
+    tokenize, Field, GroupInstanceIdx, LineAnalysis, MessageAnalysis, MessageFieldIdx, Resolution,
+    ResolutionIssue, Selector,
 };
 use crate::config::Config;
 use crate::ctx::{analyze, Ctx};
@@ -178,16 +179,25 @@ fn assert_conflict_keeps_only_safe_prefix(sources: DictionarySources, line: &str
     assert_eq!(analysis.groups.len(), 1);
     assert_eq!(analysis.groups[0].owner, SourceRole::Transport);
     let spans = analysis.group_spans();
-    assert_eq!(spans.instance(0), Some(hop.span()));
     assert_eq!(
-        spans.group(4),
+        spans.instance(GroupInstanceIdx::new(0).unwrap()),
+        Some(hop.span())
+    );
+    assert_eq!(
+        spans.group(MessageFieldIdx::from_index(4)),
         Some(analysis.fields[4].tag_start..hop.value_end())
     );
-    assert_eq!(spans.group_def(4).unwrap().owner, SourceRole::Transport);
+    assert_eq!(
+        spans
+            .group_def(MessageFieldIdx::from_index(4))
+            .unwrap()
+            .owner,
+        SourceRole::Transport
+    );
     for (index, field) in analysis.fields.iter().enumerate().skip(6) {
         assert_unowned(&analysis, field, line);
-        assert_eq!(spans.group(index as u32), None);
-        assert_eq!(spans.group_def(index as u32), None);
+        assert_eq!(spans.group(MessageFieldIdx::from_index(index)), None);
+        assert_eq!(spans.group_def(MessageFieldIdx::from_index(index)), None);
     }
 }
 
@@ -362,7 +372,7 @@ fn opened_header_group_keeps_ownership_despite_application_root_candidates() {
     let analysis = decode(line, original.clone());
     assert_eq!(analysis.resolution.issue, None);
     assert_eq!(analysis.groups.len(), 2);
-    assert_eq!(analysis.groups[1].parent_idx(), Some(0));
+    assert_eq!(analysis.groups[1].parent_idx(), GroupInstanceIdx::new(0));
     assert_eq!(analysis.groups[1].depth, 2);
     assert!(analysis
         .groups
@@ -421,7 +431,7 @@ fn assert_invalidated(analysis: &MessageAnalysis, line: &str, issue: ResolutionI
     let spans = analysis.group_spans();
     for (index, field) in analysis.fields.iter().enumerate() {
         assert_unowned(analysis, field, line);
-        assert_eq!(spans.group(index as u32), None);
+        assert_eq!(spans.group(MessageFieldIdx::from_index(index)), None);
     }
 }
 
@@ -465,7 +475,7 @@ fn each_nested_selector_invalidates_sources_references_and_groups_without_fallba
         assert_eq!(decoded.resolution.application_binding, NonZeroU64::new(32));
         assert_eq!(decoded.resolution.transport_binding, NonZeroU64::new(32));
         assert_eq!(decoded.groups.len(), 2);
-        assert_eq!(decoded.groups[1].parent_idx(), Some(0));
+        assert_eq!(decoded.groups[1].parent_idx(), GroupInstanceIdx::new(0));
         assert_eq!(decoded.enum_label(decoded.first(54).unwrap()), Some("Buy"));
         let nested = format!("{envelope}{entries}{tag}={value}|{suffix}");
         assert_invalidated(

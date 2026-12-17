@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use crate::codec::{ByteOffset, Field, LineAnalysis, MessageAnalysis};
+use crate::codec::{ByteOffset, EntryOrdinal, Field, LineAnalysis, MessageAnalysis};
 use crate::dictionary::Datatype;
 use crate::tag;
 use std::cmp::Ordering;
@@ -186,7 +186,7 @@ impl Mod {
 
     /// The pair for one entry: depth chooses it, the entry number alternates
     /// within it, so two adjacent entries of one group never look the same.
-    fn of_entry(depth: u8, entry: u32) -> Mod {
+    fn of_entry(depth: u8, entry: EntryOrdinal) -> Mod {
         const BY_DEPTH: [[Mod; 2]; DEEPEST_MARKED as usize] = [
             [Mod::Group1a, Mod::Group1b],
             [Mod::Group2a, Mod::Group2b],
@@ -194,7 +194,7 @@ impl Mod {
         ];
         // `entry` is 1-based, so an odd one is the first of its pair.
         BY_DEPTH[usize::from(depth.clamp(1, DEEPEST_MARKED) - 1)]
-            [usize::from(entry.is_multiple_of(2))]
+            [usize::from(entry.get().is_multiple_of(2))]
     }
 }
 
@@ -313,10 +313,10 @@ fn message_tokens(
         for entry in message.ancestors(first_field) {
             #[cfg(test)]
             work::ANCESTORS.set(work::ANCESTORS.get() + 1);
-            if (entry.first_field as usize) < first {
+            if entry.first_field.index() < first {
                 let range = message.entry_span(entry);
                 if intersects(&range, window) {
-                    let field = &message.fields[entry.first_field as usize];
+                    let field = message.field(entry.first_field);
                     out.push(Token {
                         range,
                         kind: Kind::Group,
@@ -345,11 +345,8 @@ fn message_tokens(
 
         // At the same start column the field precedes its overlapping entry.
         if overlays {
-            if let Some(entry) = field
-                .group_idx()
-                .map(|index| &message.groups[index as usize])
-            {
-                if entry.first_field as usize == first + at {
+            if let Some(entry) = field.group_idx().map(|index| message.group_instance(index)) {
+                if entry.first_field.index() == first + at {
                     out.push(Token {
                         range: message.entry_span(entry),
                         kind: Kind::Group,
@@ -417,6 +414,7 @@ pub(super) fn line_modifiers(line: &[u8], message: &MessageAnalysis) -> LineMods
     }
 }
 
+#[inline]
 pub(super) fn field_modifiers(message: &MessageAnalysis, field: &Field, line: &LineMods) -> u32 {
     let mut mods = line.shared;
     match message.field_definition(field) {
@@ -436,7 +434,7 @@ pub(super) fn field_modifiers(message: &MessageAnalysis, field: &Field, line: &L
     if field.is_counter() {
         mods |= Mod::Count.bit();
     }
-    if let Some(entry) = field.group_idx().map(|idx| &message.groups[idx as usize]) {
+    if let Some(entry) = field.group_idx().map(|index| message.group_instance(index)) {
         mods |= Mod::of_entry(entry.depth, entry.entry).bit();
     }
     match field.tag {
@@ -900,9 +898,11 @@ mod tests {
 
     #[test]
     fn depth_beyond_the_marked_pairs_reuses_the_deepest() {
-        assert_eq!(Mod::of_entry(1, 1), Mod::Group1a);
-        assert_eq!(Mod::of_entry(1, 2), Mod::Group1b);
-        assert_eq!(Mod::of_entry(3, 1), Mod::Group3a);
-        assert_eq!(Mod::of_entry(9, 2), Mod::Group3b);
+        let first = EntryOrdinal::new(1).unwrap();
+        let second = EntryOrdinal::new(2).unwrap();
+        assert_eq!(Mod::of_entry(1, first), Mod::Group1a);
+        assert_eq!(Mod::of_entry(1, second), Mod::Group1b);
+        assert_eq!(Mod::of_entry(3, first), Mod::Group3a);
+        assert_eq!(Mod::of_entry(9, second), Mod::Group3b);
     }
 }

@@ -226,8 +226,8 @@ fn custom_relationships_are_bound_within_the_same_group_entry() {
     let first = lengths[0].group_idx().unwrap();
     let second = lengths[1].group_idx().unwrap();
     assert_ne!(
-        message.groups[first as usize].parent_idx(),
-        message.groups[second as usize].parent_idx()
+        message.group_instance(first).parent_idx(),
+        message.group_instance(second).parent_idx()
     );
     assert_eq!(message.data_length_issues.len(), 1);
     assert_eq!(

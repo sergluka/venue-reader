@@ -2,7 +2,7 @@
 use super::tokenize::{check_line_bytes, scan_with, sniff_separator, ValueEnd, MAX_TAG_DIGITS};
 use super::{
     decode_non_message, tokenize_bounded, ByteOffset, FieldSpan, LineAnalysis, LineKind,
-    LineTokens, SkipReason,
+    LineTokens, MessageFieldIdx, SkipReason,
 };
 use crate::dictionary::Dict;
 use std::ops::Range;
@@ -244,7 +244,7 @@ fn decimal(bytes: &[u8]) -> Option<usize> {
 }
 /// The provisional interpretation of a tag that can carry DATA in a known dictionary.
 struct Candidate {
-    index: usize,
+    field_idx: MessageFieldIdx,
     source: Option<Dict>,
     scoped_scalar: bool,
     length_tag: Option<u32>,
@@ -291,7 +291,7 @@ pub(crate) fn scan(
             };
             let length_tag = source.as_ref().and_then(|dict| dict.data_length_tag(tag));
             let mut candidate = Candidate {
-                index: prior.len(),
+                field_idx: MessageFieldIdx::from_index(prior.len()),
                 source,
                 scoped_scalar,
                 length_tag,
@@ -384,7 +384,7 @@ impl Scan {
                 && candidate.issue.is_none()
             {
                 // Integrity uses the first parsed CheckSum. A premature one can still be DATA.
-                if let Some(checksum) = self.tokens.fields[candidate.index + 1..]
+                if let Some(checksum) = self.tokens.fields[candidate.field_idx.index() + 1..]
                     .iter()
                     .find(|field| field.tag == crate::tag::CHECK_SUM)
                 {
@@ -403,7 +403,7 @@ impl Scan {
 
     fn uncertain_boundary(&mut self, pos: usize) {
         let candidate = &mut self.candidates[pos];
-        let mut field = self.tokens.fields[candidate.index];
+        let mut field = self.tokens.fields[candidate.field_idx.index()];
         field.value_end = field.value_start;
         self.incomplete = Some(field);
         candidate.issue = Some(DataLengthIssue {
@@ -411,7 +411,7 @@ impl Scan {
             range: field.tag_start..field.tag_end,
             cause: DataLengthCause::Boundary,
         });
-        self.tokens.fields.truncate(candidate.index);
+        self.tokens.fields.truncate(candidate.field_idx.index());
         self.candidates.truncate(pos + 1);
     }
 
@@ -428,7 +428,7 @@ impl Scan {
             if candidate.source.is_none() || candidate.scoped_scalar {
                 continue;
             }
-            let Some(field) = self.tokens.fields.get(candidate.index).copied() else {
+            let Some(field) = self.tokens.fields.get(candidate.field_idx.index()).copied() else {
                 continue;
             };
             if bytes[field.value_end.index()..next].contains(&b'\n') {
@@ -451,7 +451,7 @@ impl Scan {
         };
         let mut issues = Vec::new();
         for candidate in self.candidates {
-            let field = &message.fields[candidate.index];
+            let field = message.field(candidate.field_idx);
             let actual_source = message.field_dict(field).filter(|_| message.is_data(field));
             if candidate.scoped_scalar
                 && actual_source.is_none()
@@ -473,9 +473,10 @@ impl Scan {
                 _ => false,
             };
             let predecessor = candidate
-                .index
+                .field_idx
+                .index()
                 .checked_sub(1)
-                .map(|index| &message.fields[index]);
+                .map(|index| message.field(MessageFieldIdx::from_index(index)));
             let has_length =
                 predecessor.is_some_and(|length| Some(length.tag) == candidate.length_tag);
             let same_entry = predecessor.is_some_and(|length| {
@@ -498,7 +499,7 @@ impl Scan {
                         .issue
                         .expect("an incomplete DATA field has a framing issue")
                 });
-                self.tokens.fields.truncate(candidate.index);
+                self.tokens.fields.truncate(candidate.field_idx.index());
                 let LineAnalysis::Message(prefix) = decode(&self.tokens) else {
                     unreachable!()
                 };
@@ -565,14 +566,14 @@ mod tests {
             tokens,
             candidates: vec![
                 Candidate {
-                    index: 3,
+                    field_idx: MessageFieldIdx::from_index(3),
                     source: Some(dict.clone()),
                     scoped_scalar: false,
                     length_tag: Some(95),
                     issue: Some(first.clone()),
                 },
                 Candidate {
-                    index: 5,
+                    field_idx: MessageFieldIdx::from_index(5),
                     source: Some(dict.clone()),
                     scoped_scalar: false,
                     length_tag: Some(95),

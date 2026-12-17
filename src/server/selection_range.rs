@@ -208,7 +208,7 @@ fn levels(
     let mut out = Vec::with_capacity(3);
     if let Some(Grouped { message, spans }) = grouped {
         if let Some(field_idx) = message.field_idx_at(cursor) {
-            let field = &message.fields[field_idx];
+            let field = message.field(field_idx);
             // A cursor on the tag digits or the `=` is inside the field and not
             // inside its value; a value level there would exclude the position
             // the request was about.
@@ -221,7 +221,7 @@ fn levels(
             // not inside its own group, so the ancestor walk below would never
             // reach it, and a cursor on `453=3` would jump straight to the line
             // — past the very group that tag announces.
-            if let Some(own) = spans.group(field_idx as u32) {
+            if let Some(own) = spans.group(field_idx) {
                 out.push(own);
             }
 
@@ -235,7 +235,7 @@ fn levels(
                 if let Some(instance) = spans.instance(idx) {
                     out.push(instance);
                 }
-                let instance = &message.groups[idx as usize];
+                let instance = message.group_instance(idx);
                 if let Some(group) = spans.group(instance.count_field_idx) {
                     out.push(group);
                 }

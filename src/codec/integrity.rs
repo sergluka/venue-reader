@@ -8,15 +8,15 @@
 //!
 //! The rule gates arithmetic separately from envelope presence checks.
 
-use super::Field;
+use super::{Field, MessageAnalysis, MessageFieldIdx};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Integrity {
-    /// Index into `LineAnalysis.fields` of the first BeginString(8),
+    /// Index into `MessageAnalysis.fields` of the first BeginString(8),
     /// BodyLength(9) and CheckSum(10).
-    pub begin_string: Option<u32>,
-    pub body_length_field: Option<u32>,
-    pub check_sum_field: Option<u32>,
+    pub begin_string: Option<MessageFieldIdx>,
+    pub body_length_field: Option<MessageFieldIdx>,
+    pub check_sum_field: Option<MessageFieldIdx>,
     /// What BodyLength should be.
     pub body_length: u64,
     /// What CheckSum should be; render as `{:03}`.
@@ -58,9 +58,9 @@ pub(crate) fn compute(bytes: &[u8], fields: &[Field]) -> Integrity {
         .sum();
 
     Integrity {
-        begin_string: begin_string.map(|index| index as u32),
-        body_length_field: body_length_field.map(|index| index as u32),
-        check_sum_field: check_sum_field.map(|index| index as u32),
+        begin_string: begin_string.map(MessageFieldIdx::from_index),
+        body_length_field: body_length_field.map(MessageFieldIdx::from_index),
+        check_sum_field: check_sum_field.map(MessageFieldIdx::from_index),
         body_length,
         check_sum: (sum % 256) as u8,
     }
@@ -70,14 +70,14 @@ impl Integrity {
     pub(crate) fn check_sum_after_length_edit(
         &self,
         bytes: &[u8],
-        fields: &[Field],
+        message: &MessageAnalysis,
         new_length: &str,
     ) -> u8 {
         let added = sum_bytes(new_length.as_bytes()) as u8;
         match self.body_length_field {
             Some(at) if self.check_sum_field.is_some_and(|end| at >= end) => self.check_sum,
             Some(at) => {
-                let removed = sum_bytes(fields[at as usize].value(bytes)) as u8;
+                let removed = sum_bytes(message.field(at).value(bytes)) as u8;
                 self.check_sum.wrapping_sub(removed).wrapping_add(added)
             }
             None => self
@@ -138,9 +138,9 @@ mod tests {
         assert_eq!(format!("{:03}", facts.check_sum), "171");
         assert_eq!(
             (
-                facts.begin_string,
-                facts.body_length_field,
-                facts.check_sum_field
+                facts.begin_string.map(MessageFieldIdx::index),
+                facts.body_length_field.map(MessageFieldIdx::index),
+                facts.check_sum_field.map(MessageFieldIdx::index)
             ),
             (Some(0), Some(1), Some(7))
         );

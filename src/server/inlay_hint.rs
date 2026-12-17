@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::dispatch::{Dispatched, HandlerResult, Notices, RequestTask, Snapshot};
 use super::ServerState;
-use crate::codec::ByteOffset;
+use crate::codec::{ByteOffset, MessageFieldIdx};
 use crate::config::InlayHints;
 use crate::document::{Column, Columns, LineNo, LineRange};
 use crate::render::hint;
@@ -143,6 +143,7 @@ fn answer(params: &InlayHintParams, wanted: &Wanted, snapshot: &Snapshot) -> Han
             }
         }
         for (at, field) in message.fields.iter().enumerate() {
+            let at = MessageFieldIdx::from_index(at);
             let render = &snapshot.render;
             if let Some(label) = hint::tag(message, at, &wanted.hints, &line.bytes, render) {
                 wants.push(Want {
@@ -193,7 +194,7 @@ fn answer(params: &InlayHintParams, wanted: &Wanted, snapshot: &Snapshot) -> Han
                     label,
                     wanted,
                     snapshot,
-                    dictionary.of(message.fields[at].owner()),
+                    dictionary.of(message.field(at).owner()),
                     number,
                     column,
                     uri,
@@ -218,7 +219,7 @@ enum What {
     Summary(StructuredSummary),
     Field {
         kind: Kind,
-        at: usize,
+        at: MessageFieldIdx,
         label: String,
     },
 }
@@ -253,7 +254,7 @@ impl Kind {
 fn field_hint(
     line_text: &crate::document::Line,
     message: &crate::codec::MessageAnalysis,
-    at: usize,
+    at: MessageFieldIdx,
     kind: Kind,
     label: String,
     wanted: &Wanted,
@@ -263,7 +264,7 @@ fn field_hint(
     column: Column,
     uri: &str,
 ) -> Value {
-    let field = &message.fields[at];
+    let field = message.field(at);
     let mut data = json!({
         "uri": uri,
         "version": _snapshot.version,
@@ -276,7 +277,7 @@ fn field_hint(
         "tag": field.tag,
     });
     if let Some(instance) = field.group_idx() {
-        data["group"] = json!({ "index": instance });
+        data["group"] = json!({ "index": instance.index() });
     }
     let mut out = json!({
         "position": { "line": line, "character": column },
@@ -349,7 +350,7 @@ pub(super) fn defers_tooltips(caps: &lsp_types::ClientCapabilities) -> bool {
 pub(super) fn tooltip(
     line: &crate::document::Line,
     message: &crate::codec::MessageAnalysis,
-    at: usize,
+    at: MessageFieldIdx,
     snapshot: &Snapshot,
     dictionary: Option<&str>,
     format: &MarkupKind,
@@ -415,6 +416,7 @@ fn resolve(mut hint: Value, format: &MarkupKind, snapshot: &Snapshot) -> Handler
         .fields
         .iter()
         .position(|field| u64::from(field.tag_start) == offset)
+        .map(MessageFieldIdx::from_index)
     else {
         return Ok(hint);
     };
@@ -422,13 +424,13 @@ fn resolve(mut hint: Value, format: &MarkupKind, snapshot: &Snapshot) -> Handler
     // so a document reopened at the same version can put a different field at
     // the same byte — and the tooltip would then describe it under the old
     // label. Code lens guards the same lifecycle with its line hash.
-    if data["tag"].as_u64() != Some(u64::from(message.fields[at].tag)) {
+    if data["tag"].as_u64() != Some(u64::from(message.field(at).tag)) {
         return Ok(hint);
     }
     let dictionary = snapshot
         .names
         .of_analysis(message)
-        .of(message.fields[at].owner());
+        .of(message.field(at).owner());
     if let Some(tip) = tooltip(line, message, at, snapshot, dictionary, format) {
         hint["tooltip"] = tip;
     }

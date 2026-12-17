@@ -4,6 +4,7 @@
 //! transport and application sources. [`crate::ctx`] picks the sources for a line.
 
 pub mod decode;
+mod indices;
 pub mod integrity;
 mod packed;
 pub mod records;
@@ -19,6 +20,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use decode::{decode, decode_non_message, decode_tokenized};
+pub use indices::{EntryOrdinal, GroupInstanceIdx, MessageFieldIdx};
 pub use integrity::Integrity;
 pub use records::{DataLengthCause, DataLengthIssue};
 
@@ -29,10 +31,6 @@ use crate::dictionary::{
     MsgIdx, SourceRole, Standard,
 };
 use packed::Packed16;
-
-/// `GroupInstance::parent` is wider than `Field::group` only because it never
-/// shares the struct's byte budget; the "none" case is the same idea.
-pub(crate) const NO_GROUP: u32 = u32::MAX;
 
 /// A byte offset within one line, measured from the first byte of that line.
 ///
@@ -125,7 +123,7 @@ pub struct Field {
     /// a truncated length would make a repair rewrite the log with a wrong one.
     value_len: u32,
     def: Packed16,
-    group: Packed16,
+    group: Option<GroupInstanceIdx>,
     enum_idx: Packed16,
     tag_len: u8,
     flags: u8,
@@ -154,7 +152,7 @@ impl Field {
             tag: span.tag,
             value_len: span.value_end - span.value_start,
             def: Packed16::NONE,
-            group: Packed16::NONE,
+            group: None,
             enum_idx: Packed16::NONE,
             tag_len: (span.tag_end - span.tag_start) as u8,
             flags: 0,
@@ -169,8 +167,8 @@ impl Field {
         self.enum_idx = Packed16::pack(u32::from(at.raw()));
     }
 
-    fn set_group(&mut self, instance: u32) {
-        self.group = Packed16::pack(instance);
+    fn set_group(&mut self, instance: GroupInstanceIdx) {
+        self.group = Some(instance);
     }
 
     pub fn owner(&self) -> Option<SourceRole> {
@@ -205,7 +203,7 @@ impl Field {
         self.flags = 0;
         self.def = Packed16::NONE;
         self.enum_idx = Packed16::NONE;
-        self.group = Packed16::NONE;
+        self.group = None;
     }
 
     pub fn tag_end(&self) -> ByteOffset {
@@ -240,8 +238,8 @@ impl Field {
     /// Index into `MessageAnalysis.groups` of the innermost instance containing
     /// this field. A group's count field is not inside its own group — it
     /// carries the parent's index, if any.
-    pub fn group_idx(&self) -> Option<u32> {
-        self.group.get()
+    pub fn group_idx(&self) -> Option<GroupInstanceIdx> {
+        self.group
     }
 
     /// The tag as written. `tag` is the parsed number and reads `4294967295`
@@ -262,9 +260,9 @@ impl Field {
 }
 
 /// One entry of one repeating group. The ancestor chain is walked through
-/// `parent`, so a field stores a single index instead of a per-field list.
+/// `parent_idx`, so a field stores a single index instead of a per-field list.
 ///
-/// **Instances are pushed parent-before-child**, so an instance's `parent` is
+/// **Instances are pushed parent-before-child**, so an instance's `parent_idx` is
 /// always a lower index than its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupInstance {
@@ -272,14 +270,14 @@ pub struct GroupInstance {
     /// Dictionary source whose group table owns `group`.
     pub owner: SourceRole,
     /// 1-based entry number within the group.
-    pub entry: u32,
+    pub entry: EntryOrdinal,
     /// Index into `MessageAnalysis.fields` of the count field.
-    pub count_field_idx: u32,
-    /// Index into `MessageAnalysis.groups`, or [`NO_GROUP`].
-    parent_idx: u32,
+    pub count_field_idx: MessageFieldIdx,
+    /// Index into `MessageAnalysis.groups`, or None for a root.
+    parent_idx: Option<GroupInstanceIdx>,
     /// Inclusive field indices, including nested entries.
-    pub first_field: u32,
-    pub last_field: u32,
+    pub first_field: MessageFieldIdx,
+    pub last_field: MessageFieldIdx,
     /// 1 for a top-level group, at most `MAX_GROUP_DEPTH`.
     pub depth: u8,
 }
@@ -289,8 +287,8 @@ const _: () = assert!(std::mem::size_of::<GroupInstance>() == 24);
 
 impl GroupInstance {
     /// Index of the instance this one sits inside, always lower than its own.
-    pub fn parent_idx(&self) -> Option<u32> {
-        (self.parent_idx != NO_GROUP).then_some(self.parent_idx)
+    pub fn parent_idx(&self) -> Option<GroupInstanceIdx> {
+        self.parent_idx
     }
 }
 
@@ -303,27 +301,27 @@ pub struct GroupSpans {
     /// definition is kept here because it is in hand while the table is built,
     /// and a consumer that looks it up by scanning the instances turns a
     /// bounded pass into a quadratic one.
-    groups: BTreeMap<u32, (Range<ByteOffset>, GroupRef)>,
+    groups: BTreeMap<MessageFieldIdx, (Range<ByteOffset>, GroupRef)>,
 }
 
 impl GroupSpans {
     /// What one entry covers, count fields of nested groups included.
-    pub fn instance(&self, index: u32) -> Option<Range<ByteOffset>> {
-        self.instances.get(index as usize).cloned()
+    pub fn instance(&self, index: GroupInstanceIdx) -> Option<Range<ByteOffset>> {
+        self.instances.get(index.index()).cloned()
     }
 
     /// What every entry of one group occurrence covers, its count tag included.
     ///
     /// Addressed by the count field's index, not by `GroupIdx`. `None` when
     /// that field opened no entries — a zero, negative or unparseable count.
-    pub fn group(&self, count_field_idx: u32) -> Option<Range<ByteOffset>> {
+    pub fn group(&self, count_field_idx: MessageFieldIdx) -> Option<Range<ByteOffset>> {
         self.groups
             .get(&count_field_idx)
             .map(|(span, _)| span.clone())
     }
 
     /// The definition a count field opens.
-    pub fn group_def(&self, count_field_idx: u32) -> Option<GroupRef> {
+    pub fn group_def(&self, count_field_idx: MessageFieldIdx) -> Option<GroupRef> {
         self.groups.get(&count_field_idx).map(|(_, of)| *of)
     }
 }
@@ -548,6 +546,19 @@ impl MessageAnalysis {
         self.sources.application.is_some()
     }
 
+    /// Internal links require the original, unmodified message.
+    pub fn field(&self, index: MessageFieldIdx) -> &Field {
+        &self.fields[index.index()]
+    }
+
+    pub fn get_field(&self, index: MessageFieldIdx) -> Option<&Field> {
+        self.fields.get(index.index())
+    }
+
+    pub fn group_instance(&self, index: GroupInstanceIdx) -> &GroupInstance {
+        &self.groups[index.index()]
+    }
+
     /// First field with this tag, in wire order — what the summary and hover use
     /// for a repeated tag.
     pub fn first(&self, tag: u32) -> Option<&Field> {
@@ -557,21 +568,21 @@ impl MessageAnalysis {
     /// Field containing this byte offset, spanning the `=` deliberately. This,
     /// not `first`, is how hover addresses a repeated tag.
     pub fn field_at(&self, byte: ByteOffset) -> Option<&Field> {
-        Some(&self.fields[self.field_idx_at(byte)?])
+        Some(self.field(self.field_idx_at(byte)?))
     }
 
     /// The same lookup, for a caller that needs the *index* — because a group
     /// occurrence is addressed by its count field's index, so "which field is
     /// this?" and "what does it open?" are one question.
-    pub fn field_idx_at(&self, byte: ByteOffset) -> Option<usize> {
+    pub fn field_idx_at(&self, byte: ByteOffset) -> Option<MessageFieldIdx> {
         self.fields
             .iter()
             .position(|field| field.span().contains(&byte))
+            .map(MessageFieldIdx::from_index)
     }
 
     pub fn entry_span(&self, entry: &GroupInstance) -> Range<ByteOffset> {
-        self.fields[entry.first_field as usize].tag_start
-            ..self.fields[entry.last_field as usize].value_end()
+        self.field(entry.first_field).tag_start..self.field(entry.last_field).value_end()
     }
 
     /// Byte spans of this message's repeating groups.
@@ -587,13 +598,13 @@ impl MessageAnalysis {
         // The count field is deliberately outside its own group, so a group's
         // span is its instances *plus* the count field's own span — a user
         // pointing at `453=3` means the group.
-        let mut groups: BTreeMap<u32, (Range<ByteOffset>, GroupRef)> = BTreeMap::new();
+        let mut groups: BTreeMap<MessageFieldIdx, (Range<ByteOffset>, GroupRef)> = BTreeMap::new();
         for (at, instance) in self.groups.iter().enumerate() {
             let span = instances[at].clone();
             let count = instance.count_field_idx;
             let slot = groups.entry(count).or_insert_with(|| {
                 (
-                    self.fields[count as usize].span(),
+                    self.field(count).span(),
                     GroupRef {
                         owner: instance.owner,
                         index: instance.group,
@@ -611,7 +622,7 @@ impl MessageAnalysis {
         let mut chain = Vec::new();
         let mut at = field.group_idx();
         while let Some(index) = at {
-            let instance = &self.groups[index as usize];
+            let instance = self.group_instance(index);
             chain.push(instance);
             at = instance.parent_idx();
         }
@@ -670,7 +681,7 @@ impl MessageAnalysis {
         for instance in chain {
             path.push_str(self.group_definition(instance).name());
             path.push('/');
-            path.push_str(&instance.entry.to_string());
+            path.push_str(&instance.entry.get().to_string());
             path.push('/');
         }
         match self.field_name(field) {

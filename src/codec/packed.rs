@@ -1,7 +1,7 @@
 //! The one place that knows a dictionary index is stored in 16 bits.
 
 /// A dictionary index stored in 16 bits, with the top value reserved for
-/// "none". `Field` holds three of these, and while each spelled its own guard
+/// "none". `Field` holds two of these, and while each spelled its own guard
 /// one of them drifted into an unchecked cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Packed16(u16);
@@ -9,9 +9,6 @@ pub(crate) struct Packed16(u16);
 impl Packed16 {
     pub(crate) const NONE: Packed16 = Packed16(u16::MAX);
 
-    /// The largest index that packs. A component that *generates* indices — the
-    /// group annotator — bounds itself by this rather than producing one that
-    /// cannot be stored.
     pub(crate) const MAX_VALUE: usize = u16::MAX as usize - 1;
 
     /// `NONE` when the value cannot be represented: asserts in debug and

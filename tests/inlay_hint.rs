@@ -57,6 +57,26 @@ fn over(client: &mut TestClient, from: (u32, u32), to: (u32, u32)) -> Vec<Value>
 }
 
 #[test]
+fn group_indices_are_zero_based_in_wire_order_including_nested_entries() {
+    let line = "8=FIX.4.4|35=D|453=2|448=A|447=D|452=1|448=B|447=D|452=2|802=1|523=S|803=1|54=1|";
+    let mut client = open_with(hints_on(), plain_caps(), line);
+    let hints = over(&mut client, (0, 0), (0, line.len() as u32));
+    let data = |field: &str| {
+        let offset = line.find(field).unwrap();
+        hints
+            .iter()
+            .map(|hint| &hint["data"])
+            .find(|data| data["kind"] == "tag" && data["offset"] == offset)
+            .unwrap_or_else(|| panic!("missing tag hint for {field}"))
+    };
+    assert_eq!(data("448=A")["group"]["index"], 0);
+    assert_eq!(data("448=B")["group"]["index"], 1);
+    assert_eq!(data("523=S")["group"]["index"], 2);
+    assert!(data("54=1").get("group").is_none());
+    client.shutdown();
+}
+
+#[test]
 fn a_tag_and_its_value_are_labelled_where_they_end_by_default() {
     let mut client = open_with(json!({}), plain_caps(), HEARTBEAT);
     let hints = over(&mut client, (0, 0), (0, 400));

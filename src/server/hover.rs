@@ -69,12 +69,12 @@ fn answer(params: &HoverParams, format: &MarkupKind, snapshot: &Snapshot) -> Han
     let label = snapshot
         .names
         .of_analysis(message)
-        .of(message.fields[index].owner());
+        .of(message.field(index).owner());
     let Some(markdown) = hover(&line.bytes, message, index, &snapshot.render, label) else {
         return Ok(Value::Null);
     };
 
-    let span = message.fields[index].span();
+    let span = message.field(index).span();
     let columns = Columns::of(line, [span.start, span.end], snapshot.encoding);
     Ok(json!({
         // One text under whichever kind the client asked for: two renderers

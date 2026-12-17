@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use crate::codec::{Field, MessageAnalysis};
+use crate::codec::{Field, MessageAnalysis, MessageFieldIdx};
 use crate::config::InlayHints;
 use crate::dictionary::standard;
 
@@ -75,7 +75,7 @@ fn check_group_path(
         .field_name(field)
         .map_or_else(|| field.tag_digits(line).len(), str::len);
     let length = chain.iter().try_fold(leaf_bytes, |length, instance| {
-        let digits = instance.entry.checked_ilog10().unwrap_or(0) as usize + 1;
+        let digits = instance.entry.get().ilog10() as usize + 1;
         length
             .checked_add(analysis.group_definition(instance).name().len())
             .and_then(|length| length.checked_add(digits + 2))
@@ -117,7 +117,7 @@ pub(super) fn value_label_bounded(
 /// none suppresses the label.
 pub fn tag(
     analysis: &MessageAnalysis,
-    at: usize,
+    at: MessageFieldIdx,
     hints: &InlayHints,
     line: &[u8],
     options: &Options,
@@ -125,20 +125,20 @@ pub fn tag(
     if !hints.tag_names() {
         return None;
     }
-    tag_label(analysis, analysis.fields.get(at)?, line, options)
+    tag_label(analysis, analysis.get_field(at)?, line, options)
 }
 
 /// What to draw after a field's value.
 pub fn value(
     analysis: &MessageAnalysis,
-    at: usize,
+    at: MessageFieldIdx,
     hints: &InlayHints,
     options: &Options,
 ) -> Option<String> {
     if !hints.enum_values() {
         return None;
     }
-    value_label(analysis, analysis.fields.get(at)?, options)
+    value_label(analysis, analysis.get_field(at)?, options)
 }
 
 /// The summary's parts, in the order they are drawn.
@@ -184,11 +184,12 @@ mod tests {
         self::tag(&analysis, index, &all_on(), &bytes, &Options::default())
     }
 
-    fn at(analysis: &MessageAnalysis, tag: u32) -> usize {
+    fn at(analysis: &MessageAnalysis, tag: u32) -> MessageFieldIdx {
         analysis
             .fields
             .iter()
             .position(|field| field.tag == tag)
+            .map(MessageFieldIdx::from_index)
             .expect("the tag is on the line")
     }
 
@@ -222,6 +223,35 @@ mod tests {
             value(&analysis, plain, &all_on(), &Options::default()),
             None
         );
+    }
+
+    #[test]
+    fn missing_fields_have_no_hint_or_hover() {
+        let (bytes, analysis) = one(HEARTBEAT);
+        let missing = MessageFieldIdx::from_index(analysis.fields.len());
+        let options = Options::default();
+        assert_eq!(tag(&analysis, missing, &all_on(), &bytes, &options), None);
+        assert_eq!(value(&analysis, missing, &all_on(), &options), None);
+        assert_eq!(
+            crate::render::hover(&bytes, &analysis, missing, &options, None),
+            None
+        );
+    }
+
+    #[test]
+    fn group_path_budget_counts_every_digit_of_the_entry() {
+        let line = format!("8=FIX.4.4|35=W|268=10|{}", "269=0|".repeat(10));
+        let (bytes, analysis) = one(&line);
+        for number in [9, 10] {
+            let field = analysis.field(analysis.groups[number - 1].first_field);
+            let path = format!("NoMDEntries/{number}/MDEntryType");
+            assert_eq!(
+                analysis.group_path(field, &bytes).as_deref(),
+                Some(path.as_str())
+            );
+            assert!(check_group_path(&analysis, field, &bytes, path.len()).is_ok());
+            assert!(check_group_path(&analysis, field, &bytes, path.len() - 1).is_err());
+        }
     }
 
     /// Inside a repeating group the path replaces the name — one label, not two.

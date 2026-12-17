@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use super::dispatch::{BackgroundEvent, BackgroundResult, BackgroundTask, Dispatched, Snapshot};
 use super::ServerState;
-use crate::codec::{ByteOffset, GroupSpans, LineKind, MessageAnalysis};
+use crate::codec::{
+    ByteOffset, GroupInstanceIdx, GroupSpans, LineKind, MessageAnalysis, MessageFieldIdx,
+};
 use crate::config::SymbolDepth;
 use crate::document::{Column, Columns, LineNo};
 use crate::render::{symbol, Options};
@@ -657,7 +659,7 @@ fn children(line: &[u8], message: &MessageAnalysis, wanted: &Wanted) -> Vec<Symb
         // Groups flattened away: every field is a row of the message, in wire
         // order, which is what a reader scanning for a tag wants.
         SymbolDepth::Fields => (0..message.fields.len())
-            .map(|at| field_symbol(line, message, at, wanted))
+            .map(|at| field_symbol(line, message, MessageFieldIdx::from_index(at), wanted))
             .collect(),
         SymbolDepth::Full => nested(line, message, wanted),
     }
@@ -668,16 +670,17 @@ fn children(line: &[u8], message: &MessageAnalysis, wanted: &Wanted) -> Vec<Symb
 enum Slot {
     Field(Symbol),
     /// Index of the count field that opens the group.
-    Group(usize),
+    Group(MessageFieldIdx),
 }
 
 fn nested(line: &[u8], message: &MessageAnalysis, wanted: &Wanted) -> Vec<Symbol> {
     let spans = message.group_spans();
     // Keyed by the instance a field belongs to; `None` is the message itself.
-    let mut owned: BTreeMap<Option<u32>, Vec<Slot>> = BTreeMap::new();
-    let mut first_field: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut owned: BTreeMap<Option<GroupInstanceIdx>, Vec<Slot>> = BTreeMap::new();
+    let mut first_field: BTreeMap<GroupInstanceIdx, MessageFieldIdx> = BTreeMap::new();
 
     for (at, field) in message.fields.iter().enumerate() {
+        let at = MessageFieldIdx::from_index(at);
         let owner = representable(message, field.group_idx());
         if let Some(instance) = field.group_idx() {
             first_field.entry(instance).or_insert(at);
@@ -687,7 +690,7 @@ fn nested(line: &[u8], message: &MessageAnalysis, wanted: &Wanted) -> Vec<Symbol
         // entries — a zero, negative or unparseable count — has no group, and
         // stays an ordinary field.
         let opens = spans
-            .group(at as u32)
+            .group(at)
             .filter(|_| group_depth(message, field.group_idx()) <= MAX_NESTING);
         let slot = match opens {
             Some(_) => Slot::Group(at),
@@ -699,20 +702,20 @@ fn nested(line: &[u8], message: &MessageAnalysis, wanted: &Wanted) -> Vec<Symbol
     // Deepest first, so a group's entries exist by the time the entry that
     // contains that group is built. Instances are pushed parent-before-child,
     // so reverse index order is deepest first.
-    let mut entries: BTreeMap<usize, Vec<Symbol>> = BTreeMap::new();
-    for idx in (0..message.groups.len()).rev() {
-        let instance = &message.groups[idx];
+    let mut entries: BTreeMap<MessageFieldIdx, Vec<Symbol>> = BTreeMap::new();
+    for (position, instance) in message.groups.iter().enumerate().rev() {
+        let index = GroupInstanceIdx::new(position).expect("decoded group instance");
         if instance.depth > MAX_NESTING {
             continue;
         }
-        let Some(range) = spans.instance(idx as u32) else {
+        let Some(range) = spans.instance(index) else {
             continue;
         };
         let selection = first_field
-            .get(&(idx as u32))
-            .map_or(range.clone(), |at| message.fields[*at].span());
+            .get(&index)
+            .map_or(range.clone(), |at| message.field(*at).span());
         let children = resolve(
-            owned.remove(&Some(idx as u32)).unwrap_or_default(),
+            owned.remove(&Some(index)).unwrap_or_default(),
             &mut entries,
             line,
             message,
@@ -720,7 +723,7 @@ fn nested(line: &[u8], message: &MessageAnalysis, wanted: &Wanted) -> Vec<Symbol
             wanted,
         );
         entries
-            .entry(instance.count_field_idx as usize)
+            .entry(instance.count_field_idx)
             .or_default()
             .push(Symbol {
                 name: symbol::instance(instance.entry),
@@ -743,7 +746,7 @@ fn nested(line: &[u8], message: &MessageAnalysis, wanted: &Wanted) -> Vec<Symbol
 
 fn resolve(
     slots: Vec<Slot>,
-    entries: &mut BTreeMap<usize, Vec<Symbol>>,
+    entries: &mut BTreeMap<MessageFieldIdx, Vec<Symbol>>,
     line: &[u8],
     message: &MessageAnalysis,
     spans: &GroupSpans,
@@ -757,12 +760,12 @@ fn resolve(
                 // Built deepest first, so they are in reverse entry order here.
                 let mut children = entries.remove(&at).unwrap_or_default();
                 children.reverse();
-                let count = &message.fields[at];
+                let count = message.field(at);
                 // Both are `Some`: a `Group` slot is only made for a count
                 // field the span table answered for.
                 let (range, of) = spans
-                    .group(at as u32)
-                    .zip(spans.group_def(at as u32))
+                    .group(at)
+                    .zip(spans.group_def(at))
                     .expect("the slot was made from this table");
                 Symbol {
                     name: symbol::group(line, message, at, of),
@@ -776,8 +779,13 @@ fn resolve(
         .collect()
 }
 
-fn field_symbol(line: &[u8], message: &MessageAnalysis, at: usize, wanted: &Wanted) -> Symbol {
-    let field = &message.fields[at];
+fn field_symbol(
+    line: &[u8],
+    message: &MessageAnalysis,
+    at: MessageFieldIdx,
+    wanted: &Wanted,
+) -> Symbol {
+    let field = message.field(at);
     Symbol {
         name: symbol::field(line, message, at),
         kind: wanted.kinds.field,
@@ -789,17 +797,20 @@ fn field_symbol(line: &[u8], message: &MessageAnalysis, at: usize, wanted: &Want
 }
 
 /// One deeper than the instance the count field sits in.
-fn group_depth(message: &MessageAnalysis, owner: Option<u32>) -> u8 {
-    owner.map_or(1, |idx| message.groups[idx as usize].depth + 1)
+fn group_depth(message: &MessageAnalysis, owner: Option<GroupInstanceIdx>) -> u8 {
+    owner.map_or(1, |idx| message.group_instance(idx).depth + 1)
 }
 
 /// The nearest ancestor instance the outline still represents.
 ///
 /// Past [`MAX_NESTING`] a field attaches to the last representable ancestor
 /// rather than to an entry that was never emitted.
-fn representable(message: &MessageAnalysis, mut owner: Option<u32>) -> Option<u32> {
+fn representable(
+    message: &MessageAnalysis,
+    mut owner: Option<GroupInstanceIdx>,
+) -> Option<GroupInstanceIdx> {
     while let Some(idx) = owner {
-        let instance = &message.groups[idx as usize];
+        let instance = message.group_instance(idx);
         if instance.depth <= MAX_NESTING {
             return Some(idx);
         }

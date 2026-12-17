@@ -4,7 +4,7 @@
 //! else, so a row that needs its `detail` to be identifiable is not identifiable
 //! everywhere.
 
-use crate::codec::{GroupRef, MessageAnalysis};
+use crate::codec::{EntryOrdinal, GroupRef, MessageAnalysis, MessageFieldIdx};
 
 use super::{summary, Options, Template};
 
@@ -26,8 +26,8 @@ pub fn message(line: &[u8], analysis: &MessageAnalysis, options: &Options) -> St
 
 /// `Side (54) = 1 (Buy)` — and `54 = 1` when the dictionary does not know the
 /// tag, because a bare `(54)` reads as a name that failed to render.
-pub fn field(line: &[u8], analysis: &MessageAnalysis, at: usize) -> String {
-    let Some(field) = analysis.fields.get(at) else {
+pub fn field(line: &[u8], analysis: &MessageAnalysis, at: MessageFieldIdx) -> String {
+    let Some(field) = analysis.get_field(at) else {
         return String::new();
     };
     let mut out = match analysis.field_name(field) {
@@ -54,7 +54,7 @@ pub fn field(line: &[u8], analysis: &MessageAnalysis, at: usize) -> String {
 pub fn group(
     line: &[u8],
     analysis: &MessageAnalysis,
-    count_field_idx: usize,
+    count_field_idx: MessageFieldIdx,
     of: GroupRef,
 ) -> String {
     let name = analysis
@@ -63,7 +63,7 @@ pub fn group(
         .expect("group source")
         .group(of.index)
         .name();
-    let Some(count) = analysis.fields.get(count_field_idx) else {
+    let Some(count) = analysis.get_field(count_field_idx) else {
         return name.to_owned();
     };
     match count.text(line).filter(|text| !text.is_empty()) {
@@ -72,9 +72,7 @@ pub fn group(
     }
 }
 
-/// `[1]`. The number is the entry as a person counts them, which is the one
-/// place `GroupInstance::entry` is used.
-pub fn instance(entry: u32) -> String {
+pub fn instance(entry: EntryOrdinal) -> String {
     format!("[{entry}]")
 }
 
@@ -103,9 +101,12 @@ mod tests {
         let analysis = message_of("8=FIX.4.4|35=D|54=1|9999=x");
         let message = analysis.message().expect("a message");
         let line = b"8=FIX.4.4|35=D|54=1|9999=x";
-        assert_eq!(field(line, message, 2), "Side (54) = 1 (Buy)");
         assert_eq!(
-            field(line, message, 3),
+            field(line, message, MessageFieldIdx::from_index(2)),
+            "Side (54) = 1 (Buy)"
+        );
+        assert_eq!(
+            field(line, message, MessageFieldIdx::from_index(3)),
             "9999 = x",
             "an unknown tag names itself"
         );
@@ -117,18 +118,20 @@ mod tests {
         let analysis = message_of(text);
         let message = analysis.message().expect("a message");
         let first = &message.groups[0];
+        let definition = GroupRef {
+            owner: first.owner,
+            index: first.group,
+        };
         assert_eq!(
-            group(
-                text.as_bytes(),
-                message,
-                first.count_field_idx as usize,
-                GroupRef {
-                    owner: first.owner,
-                    index: first.group
-                }
-            ),
+            group(text.as_bytes(), message, first.count_field_idx, definition),
             "NoPartyIDs (453) = 2"
         );
+        let missing = MessageFieldIdx::from_index(message.fields.len());
+        assert_eq!(
+            group(text.as_bytes(), message, missing, definition),
+            "NoPartyIDs"
+        );
+        assert_eq!(field(text.as_bytes(), message, missing), "");
         assert_eq!(instance(first.entry), "[1]");
     }
 
