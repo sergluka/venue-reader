@@ -1,5 +1,8 @@
 //! Configuration and raw selectors resolve sources before entering the codec.
 
+#[cfg(feature = "bench-instructions")]
+#[doc(hidden)]
+pub mod instructions;
 mod native;
 
 use crate::codec::{

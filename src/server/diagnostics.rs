@@ -13,6 +13,8 @@
 //!
 
 mod cap;
+#[cfg(feature = "bench-instructions")]
+pub mod instructions;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -722,6 +724,8 @@ impl ServerState {
                     return;
                 }
                 self.publish_current(&uri, Some(total));
+                #[cfg(feature = "bench-instructions")]
+                instructions::completed(self, &uri, generation, total);
                 self.diagnostics.inflight.remove(&uri);
             }
             Report::Panicked {

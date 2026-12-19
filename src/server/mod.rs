@@ -22,6 +22,8 @@ mod execute_command;
 mod external;
 pub mod hover;
 mod inlay_hint;
+#[cfg(feature = "bench-instructions")]
+pub mod instructions;
 pub mod lifecycle;
 mod method;
 mod pending_requests;

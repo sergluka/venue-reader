@@ -172,7 +172,9 @@ Green before every commit:
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features bench-instructions -- -D warnings
 cargo test
+cargo test --features bench-instructions --lib
 cargo deny check          # after any dependency change
 ruff check tools
 python3 -m unittest discover -s tools   # the dictionary projection's own tests
