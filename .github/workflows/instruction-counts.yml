@@ -1,0 +1,88 @@
+name: Instruction-count benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Trusted baseline for Callgrind (SHA, tag or origin/branch). Blank uses the merge base with origin/master, or HEAD^ if identical."
+        type: string
+      case:
+        description: "Exact case from tools/instructions/cases.txt (blank for all)"
+        type: string
+      size:
+        description: Logical records per case
+        type: choice
+        default: all
+        options: [all, "200", "10000", "100000"]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmarks:
+    name: ${{ matrix.check }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [Verify]
+        os: [ubuntu-24.04, macos-15-intel, macos-15, windows-2022]
+        include:
+          - check: Callgrind
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    env:
+      CHECK: ${{ matrix.check }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ matrix.check == 'Callgrind' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Install profiling tools
+        if: matrix.check == 'Callgrind'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind libc6-dbg binutils
+          cargo install --locked gungraun-runner --version 0.20.1
+
+      - name: Run selected workloads
+        id: workloads
+        shell: bash
+        env:
+          BASE: ${{ inputs.base }}
+          CASE: ${{ inputs.case }}
+          SIZE: ${{ inputs.size }}
+        run: |
+          set -euo pipefail
+          if [[ "$CHECK" == Callgrind ]]; then
+            if [[ -z "$BASE" ]]; then
+              BASE=$(git merge-base HEAD refs/remotes/origin/master)
+              if [[ "$BASE" == "$GITHUB_SHA" ]]; then
+                BASE=HEAD^
+              fi
+            fi
+            args=(--base="$BASE" --candidate="$GITHUB_SHA")
+          else
+            args=(--verify-only)
+          fi
+          if [[ -n "$CASE" ]]; then args+=(--case="$CASE"); fi
+          if [[ "$SIZE" != all ]]; then args+=(--size="$SIZE"); fi
+
+          printf '### %s on %s %s · %s\n\n```text\n' \
+            "$CHECK" "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          python3 tools/check_instructions.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$status" != 0 ]]; then
+            echo "Check failed (exit $status). See the job log for details." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo 'reported=true' >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Report failure before a summary was written
+        if: failure() && steps.workloads.outputs.reported != 'true'
+        shell: bash
+        run: |
+          printf '### %s on %s %s · %s\n\n' \
+            "$CHECK" "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Check failed before the report was complete. See the job log for details.' >> "$GITHUB_STEP_SUMMARY"
