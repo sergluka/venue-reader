@@ -85,6 +85,7 @@ class Profiler(unittest.TestCase):
             output = json.dumps({**self.artifact, **change}).encode()
             with (
                 self.subTest(change=change),
+                patch.dict(os.environ, {"CARGO_HOME": str(self.root)}, clear=True),
                 patch.object(gate.subprocess, "check_output", return_value=output),
                 self.assertRaisesRegex(ValueError, "executable"),
             ):
