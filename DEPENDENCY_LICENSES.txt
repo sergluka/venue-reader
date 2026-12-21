@@ -628,7 +628,7 @@ THE SOFTWARE.
 
 MIT License (MIT)
 ----------------------------------------
-- roxmltree 0.21.2
+- roxmltree 0.21.3
 
 The MIT License (MIT)
 
