@@ -543,8 +543,8 @@ MIT License (MIT)
 - serde_path_to_error 0.1.20
 - syn 2.0.119
 - syn 3.0.3
-- thiserror-impl 2.0.21
-- thiserror 2.0.21
+- thiserror-impl 2.0.24
+- thiserror 2.0.24
 - unicode-ident 1.0.24
 - zmij 1.0.23
 
@@ -628,7 +628,7 @@ THE SOFTWARE.
 
 MIT License (MIT)
 ----------------------------------------
-- roxmltree 0.21.2
+- roxmltree 0.21.3
 
 The MIT License (MIT)
 
